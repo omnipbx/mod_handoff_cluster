@@ -1,0 +1,179 @@
+<configuration name="handoff_cluster.conf" description="Handoff Cluster Core">
+	<!--
+	  ВНИМАНИЕ: источник истины конфигурации — платформа OmniPBX.
+	  Подстановки вида ${_switchs_uuid} / ${_handoff_key} резолвятся
+	  платформой ДО передачи конфигурации в FreeSWITCH.
+
+	  Полная спецификация: promts/HANDOFF/mod_handoff_cluster_spec.md
+	-->
+
+	<!-- Группа узлов: один инстанс FreeSWITCH = одна группа.
+	     interface — интерфейс, на котором живёт multicast/unicast пульса.
+	     Тестовый стенд: node01..node08, 192.168.92.101-108.
+	     switchs-uuid — в форме UUID (v3 выводит из него node_id);
+	     платформа OmniPBX подставит реальные значения. -->
+	<!-- mode="multicast" (default) — пульс в multicast-группу + unicast-пробы;
+	     mode="unicast" — только unicast-gossip по списку членов (для сред,
+	     где multicast заблокирован: VMware NAT, часть KVM-конфигураций). -->
+	<!-- session-interval: каденция SESSIONS (TLV 0x0C) в КЛАСТЕРНЫХ пульсах
+	     (heartbeat), а не в секундах и не в пульсах proxy. -1 = не отправлять;
+	     5..60 = замер switch_core_session_count() в каждом N-м пульсе.
+	     Значение вне диапазона (включая 0) трактуется как -1 + WARNING:
+	     это каденция, а не выключатель. Один замер обслуживает оба профиля:
+	     PULSE несёт его пирам, PROXY_STATE повторяет кеш каждый пульс.
+	     Поле несёт switch_core_session_count() — КАНАЛЫ, как и session_limit,
+	     поэтому sessions/limit сравнимы напрямую.
+	     Отсутствие тега в пакете = «нового замера не было», а не «ноль».
+	     Входит в CFG_HASH: на всех узлах группы значение должно совпадать. -->
+	<group name="omnipbx-prod-1"
+	       interface="eth0"
+	       mode="multicast"
+	       multicast-address="224.0.0.51"
+	       port="4096"
+	       ttl="1"
+	       session-interval="5">
+		<!-- Члены группы: список формирует платформа; используется
+		     unicast-пробами (прикладной уровень) и unicast-fallback -->
+		<member switchs-uuid="01a06698-e948-7cae-a40c-7889ba000101" node-ip="192.168.92.101" hostname="node01"/>
+		<member switchs-uuid="01a06698-e948-7cae-a40c-7889ba000102" node-ip="192.168.92.102" hostname="node02"/>
+		<member switchs-uuid="01a06698-e948-7cae-a40c-7889ba000103" node-ip="192.168.92.103" hostname="node03"/>
+		<member switchs-uuid="01a06698-e948-7cae-a40c-7889ba000104" node-ip="192.168.92.104" hostname="node04"/>
+		<member switchs-uuid="01a06698-e948-7cae-a40c-7889ba000105" node-ip="192.168.92.105" hostname="node05"/>
+		<member switchs-uuid="01a06698-e948-7cae-a40c-7889ba000106" node-ip="192.168.92.106" hostname="node06"/>
+		<member switchs-uuid="01a06698-e948-7cae-a40c-7889ba000107" node-ip="192.168.92.107" hostname="node07"/>
+		<member switchs-uuid="01a06698-e948-7cae-a40c-7889ba000108" node-ip="192.168.92.108" hostname="node08"/>
+		<member switchs-uuid="01a06698-e948-7cae-a40c-7889ba000109" node-ip="192.168.92.109" hostname="node09"/>
+	</group>
+
+	<!-- RAID-6 параметры группы:
+	     desired-masters       — целевое число Master (несут нагрузку)
+	     min-slaves            — минимальный тёплый резерв Slave
+	     redistribute-threshold — % СВОБОДНОЙ ёмкости флота (Σ safe_capacity всех
+	                              MASTER): если сессий погибшего/запаркованного узла
+	                              меньше этого порога, весь слот берёт один узел
+	                              (single); иначе — water-filling между Master (multi) -->
+	<cluster desired-masters="6" min-slaves="2" redistribute-threshold="50"/>
+
+	<!-- Второй профиль отправки: пульс состояния для SIP-proxy (Kamailio).
+	     Протокол — раздел 21.8 спецификации (msg_type=PROXY_STATE).
+	     enabled="false" по умолчанию: стенд без Kamailio работает как раньше.
+	     Отдельные multicast-группа/порт/ключ: proxy не должен знать
+	     кластерный security.key.
+	     Члены — адреса proxy; у них нет switchs-uuid (парсер отдельный).
+	     mcast-ttl — TTL multicast (1..255), не таймаут живости.
+	     setid — набор dispatcher на стороне proxy; interval — период
+	     PROXY_STATE. Оба передаются в DEST (spec 21.5), чтобы proxy был
+	     автономен. -->
+	<proxy enabled="false"
+	       interface="eth0"
+	       mode="multicast"
+	       multicast-address="224.0.0.52"
+	       port="4097"
+	       mcast-ttl="1"
+	       key="${_handoff_proxy_key}"
+	       interval="1000"
+	       setid="1">
+		<!-- session-interval живёт в <group>: один замер обслуживает и PULSE,
+		     и PROXY_STATE. Атрибут здесь больше не читается (WARNING). -->
+		<member node-ip="192.168.92.201" hostname="kamailio-1"/>
+		<member node-ip="192.168.92.202" hostname="kamailio-2"/>
+	</proxy>
+
+	<!-- anti-flapping         — окно подсчёта дребезга пира (мс);
+	     anti-flapping-threshold — сколько переходов ALIVE->SUSPECT за окно
+	                             переводят пира в FLAPPING (исключение из
+	                             view/tenure/epoch на flapping-hold);
+	     flapping-hold        — сколько FLAPPING-пир удерживается вне view (мс);
+	     tick-interval        — квантование коммита карты ролей (мс),
+	                            50..2000; профили:
+	                              extreme  (<500)  — LAN-демо, субсекундный failover;
+	                              normal   (=500)  — дефолт;
+	                              medium   (>500)  — WAN/джиттер, ниже CPU.
+	     ВАЖНО: anti-flapping-threshold/flapping-hold НЕ входят в CFG_HASH
+	     (rolling-update), но ОБЯЗАНЫ совпадать на всех узлах группы — иначе
+	     view разойдётся; для жёсткой гарантии есть <security fd-params-in-key>.
+	     heartbeat-interval входит в CFG_HASH; tick-interval — локальный
+	     (влияет только на скорость коммита на этом узле, в хэш не входит).
+	     Промоушен SLAVE->MASTER выполняется по подтверждённому DEAD и НЕ
+	     задерживается anti-flapping; локальный guard 5 с защищает только от
+	     повторного promotion (каскадный отказ второго MASTER в течение 5 с
+	     даёт задержку до 5 с).
+	     Профили (см. документацию):
+	       extreme: heartbeat=200 failure-threshold=600  probes 2x150 tick=100
+	       normal:  heartbeat=1000 failure-threshold=3000 probes 3x500 tick=500
+	       medium:  heartbeat=2000 failure-threshold=6000 probes 3x1000 tick=1000 -->
+	<timers heartbeat-interval="1000"
+	        start-election-timeout="30"
+	        failure-threshold="3000"
+	        t-confirm="10000"
+	        t-grace="60000"
+	        anti-flapping="60000"
+	        anti-flapping-threshold="3"
+	        flapping-hold="15000"
+	        tick-interval="500"
+	        rejoin-master-cooldown-wait="10000"
+	        rejoin-master-cooldown="300000"
+	        rejoin-finish-timeout="60000"
+	        self-drain-timeout="120000"
+	        takeover-ttl="1000"/>
+
+	<!-- takeover-ttl (spec 10/11) — единый аварийный предохранитель для
+	     опубликованного маркера recovery: когда pulse_count * heartbeat-interval
+	     превышает takeover-ttl, маркер снимается (recovery_from -> recovery_finish,
+	     recoverys_from -> withdraw). Покрывает и «запущен, но завис», и «нет старта»
+	     (ручной `handoff_takeover takeover` маркер не публикует). Диапазон
+	     100..10000 мс. Значение должно быть не меньше типичной длительности
+	     переноса, иначе маркер снимется раньше takeover_done. Входит в CFG_HASH. -->
+
+	<!-- Прикладные unicast-пробы (ICMP не используется как доказательство) -->
+	<probes count="3" interval="500"/>
+
+	<!-- Время: живость — по монотонному clock приёмника; skew для ts-отбраковки -->
+	<time skew-bound="2000" skew-safe-mode="1000" skew-measures="3"/>
+
+	<!-- state-actions (spec state-actions): что делать при смене состояния узла.
+	     Глобальный core-gate не зависит от профилей и работает всегда:
+	       target=MASTER      -> `fsctl resume` в КОНЦЕ прогона (снова берём звонки);
+	       любой другой target -> `fsctl pause`  в НАЧАЛЕ прогона (новые не берём,
+	                              идущие живут). При старте runtime (state != MASTER)
+	                              тоже выполняется `fsctl pause`.
+	     Профильные действия выполняются только для состояний MASTER/SLAVE/MAINTENANCE:
+	     для каждого managed-профиля находится <role state="<target>"> и вызывается
+	     `sofia profile <name> <op>`, где op ∈ start|stop|restart|rescan.
+	     Подтверждение — событийное: поток ждёт mod_sofia PUBLISH (up) / UNPUBLISH
+	     (down) / FAILURE (failed) для профиля, иначе default-timeout-ms.
+	     default-timeout-ms — бюджет подтверждения одного профиля, 100..60000 мс
+	     (дефолт 10000); значение вне диапазона клампится с WARNING.
+	     Профиль с <role> ОБЯЗАН задать полный набор MASTER/SLAVE/MAINTENANCE, иначе
+	     вся конфигурация отклоняется (config_error). Профиль без <role> объявлен,
+	     но не управляется (его события игнорируются).
+	     Секция НЕ входит в CFG_HASH (локальный ресурс узла).
+	     В следующем примере external объявлен, но не управляется. -->
+	<state-actions default-timeout-ms="10000">
+		<profile name="internal">
+			<role state="MASTER"      op="start"/>
+			<role state="SLAVE"       op="start"/>
+			<role state="MAINTENANCE" op="stop"/>
+		</profile>
+		<profile name="external"/>
+	</state-actions>
+
+	<!-- HMAC-аутентификация пульса; ключ раздаёт платформа.
+	     Имя группы входит в HMAC (key ++ group_name).
+	     Ключ: >=32 байт энтропии, например `openssl rand -hex 32`
+	     (64 hex-символа), ОДИН на все узлы группы, хранится в секретах
+	     платформы (Vault/KMS/.env), не в git. Пустой key = HMAC off
+	     (только для отладки, WARNING в лог). -->
+	<!-- fd-params-in-key="true" привязывает anti-flapping-threshold,
+	     flapping-hold и tick-interval к derivation HMAC-ключа
+	     (SHA256(key|group|aft=N|fh=N|ti=N)): узел с другими значениями
+	     вообще не сможет аутентифицироваться (hmac_fail) вместо тихого
+	     расхождения view/темпа коммита. ВНИМАНИЕ: при включении
+	     rolling-update невозможен — все узлы должны быть одной версии
+	     (>=1.0.2) с одинаковыми значениями; поэтому по умолчанию выключено. -->
+	<security key="${_handoff_key}" key-gen="1"
+	          fd-params-in-key="false"
+	          claim-lease-timeout="30000"
+	          claim-batch-size="10"
+	          claim-max-retries="3"/>
+</configuration>
