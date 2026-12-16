@@ -17,8 +17,9 @@
 #   (b) provides EXPLICIT .lo build rules for each helper C file (the implicit
 #   .c.lo suffix rule is bypassed by FreeSWITCH's recursive make invocation).
 #
-# Temp/build scratch space (per project convention): /home/error/tmp
-#   Override with HANDOFF_BUILD_TMP=/some/dir
+# Temp/build scratch space: $TMPDIR (fallback /tmp), e.g. /tmp/mod_handoff_cluster.
+#   Override the whole root with HANDOFF_BUILD_ROOT=/some/dir, or the individual
+#   paths with HANDOFF_BUILD_TMP=... / HANDOFF_LIBDHAC=...
 #
 # Usage (from the FreeSWITCH source root, as a pre-make step):
 #   ./src/mod/omnipbx/mod_handoff_cluster/build.sh
@@ -59,12 +60,16 @@ if [ ! -f "$FS_ROOT/build/modmake.rules" ]; then
 	echo "build.sh:          run ./bootstrap.sh && ./configure before 'make $MODNAME'" >&2
 fi
 
+# ---- scratch root (single base for libdhac + build scratch) ----
+# Defaults to $TMPDIR (usually /tmp); override with HANDOFF_BUILD_ROOT.
+BUILD_ROOT="${HANDOFF_BUILD_ROOT:-${TMPDIR:-/tmp}}"
+
 # ---- libdhac (Deterministic High Availability Cluster) ----
 # The cluster core lives in the standalone libdhac (docs/integration.md).
-# Point the build at it with HANDOFF_LIBDHAC (default /home/error/tmp/libdhac,
-# the same tmp convention used for build scratch). When the library is absent
-# the module still builds, just without the -ldhac wiring.
-LIBDHAC="${HANDOFF_LIBDHAC:-/home/error/tmp/libdhac}"
+# Point the build at it with HANDOFF_LIBDHAC (default $BUILD_ROOT/libdhac).
+# When the library is absent the module still builds, just without the -ldhac
+# wiring.
+LIBDHAC="${HANDOFF_LIBDHAC:-$BUILD_ROOT/libdhac}"
 if [ -f "$LIBDHAC/include/dhac.h" ]; then
 	LIBDHAC_CFLAGS="-I$LIBDHAC/include"
 	# No rpath: the packaged module must resolve libdhac.so.1 via the loader
@@ -79,7 +84,7 @@ else
 fi
 
 MOD_REL="${SELF#$FS_ROOT/}"
-BUILD_TMP="${HANDOFF_BUILD_TMP:-/home/error/tmp/$MODNAME}"
+BUILD_TMP="${HANDOFF_BUILD_TMP:-$BUILD_ROOT/$MODNAME}"
 mkdir -p "$BUILD_TMP"
 
 echo "build.sh: FreeSWITCH root : $FS_ROOT"
