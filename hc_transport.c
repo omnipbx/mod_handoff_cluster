@@ -306,13 +306,22 @@ static void hc_subs_sample(void)
 	cJSON *rep = NULL;
 	cJSON *profiles = NULL;
 	hc_profile_action_t *pa;
+	hc_dest_sub_t tmp[HC_DEST_MAX_SUB];
 	int i, n = 0;
 
-	hc_globals.local_sub_count = 0;
-	memset(hc_globals.local_subs, 0, sizeof(hc_globals.local_subs));
+	/*
+	 * Sample into a local buffer and publish under hc_globals.mutex only at
+	 * the end: switch_json_api_execute() is synchronous and may block, so the
+	 * shared cache must not be held during it.
+	 */
+	memset(tmp, 0, sizeof(tmp));
 
 	if (!hc_globals.config.state_actions) {
+		switch_mutex_lock(hc_globals.mutex);
+		hc_globals.local_sub_count = 0;
+		memset(hc_globals.local_subs, 0, sizeof(hc_globals.local_subs));
 		hc_globals.local_subs_ms = hc_mono_ms();
+		switch_mutex_unlock(hc_globals.mutex);
 		return;
 	}
 	if ((req = cJSON_CreateObject())) {
@@ -331,7 +340,7 @@ static void hc_subs_sample(void)
 			!(info = cJSON_GetObjectItemCaseSensitive(prof, "info"))) {
 			continue;
 		}
-		s = &hc_globals.local_subs[n];
+		s = &tmp[n];
 		switch_copy_string(s->profile, pa->name, sizeof(s->profile));
 		if ((item = cJSON_GetObjectItemCaseSensitive(info, "url"))) {
 			switch_copy_string(s->uri, switch_str_nil(item->valuestring), sizeof(s->uri));
@@ -358,13 +367,16 @@ static void hc_subs_sample(void)
 	}
 	cJSON_Delete(req);
 	for (i = 0; i < n / 2; i++) {
-		hc_dest_sub_t tmp = hc_globals.local_subs[i];
+		hc_dest_sub_t t = tmp[i];
 
-		hc_globals.local_subs[i] = hc_globals.local_subs[n - 1 - i];
-		hc_globals.local_subs[n - 1 - i] = tmp;
+		tmp[i] = tmp[n - 1 - i];
+		tmp[n - 1 - i] = t;
 	}
+	switch_mutex_lock(hc_globals.mutex);
+	memcpy(hc_globals.local_subs, tmp, sizeof(tmp));
 	hc_globals.local_sub_count = (uint8_t)n;
 	hc_globals.local_subs_ms = hc_mono_ms();
+	switch_mutex_unlock(hc_globals.mutex);
 }
 
 static int hc_subs_tick(void)
@@ -645,6 +657,8 @@ static void *SWITCH_THREAD_FUNC hc_recv_thread(switch_thread_t *thread, void *ob
 
 		src[0] = '\0';
 		switch_get_addr(src, sizeof(src), from);
+		/* real sender port (was hard-coded 0): the engine uses it for diagnostics */
+		src_port = (uint16_t)switch_sockaddr_get_port(from);
 		hc_dhac_live_packet(0, (uint8_t *)buf, len, zstr(src) ? NULL : src, src_port);
 	}
 
@@ -652,8 +666,10 @@ static void *SWITCH_THREAD_FUNC hc_recv_thread(switch_thread_t *thread, void *ob
 }
 
 /*
- * Tick thread (50 ms): refresh the local samples the library reads when it
- * builds a pulse, then advance the engine.
+ * Tick thread (50 ms): refresh the cheap local samples the library reads when
+ * it builds a pulse, then advance the engine. The DEST/subs sample is NOT done
+ * here: sofia.status.info is synchronous and could stall the tick (a stalled
+ * tick is seen as SUSPECT/DEAD by peers), so it runs in hc_subs_thread.
  */
 static void *SWITCH_THREAD_FUNC hc_tick_thread(switch_thread_t *thread, void *obj)
 {
@@ -662,9 +678,24 @@ static void *SWITCH_THREAD_FUNC hc_tick_thread(switch_thread_t *thread, void *ob
 	while (hc_globals.running && hc_globals.transport_started) {
 		hc_load_refresh();
 		hc_sessions_tick();
-		hc_subs_tick();
 		hc_dhac_live_tick();
 		switch_sleep(50 * 1000);
+	}
+	return NULL;
+}
+
+/*
+ * Subs thread (1 s): sample the sofia profile addresses off the engine tick.
+ * One second matches the default heartbeat, so the DEST refresh cadence (in
+ * session-interval units) is preserved.
+ */
+static void *SWITCH_THREAD_FUNC hc_subs_thread(switch_thread_t *thread, void *obj)
+{
+	(void)thread; (void)obj;
+
+	while (hc_globals.running && hc_globals.transport_started) {
+		hc_subs_tick();
+		switch_sleep(1000 * 1000);
 	}
 	return NULL;
 }
@@ -930,7 +961,13 @@ switch_status_t hc_transport_start(void)
 	switch_thread_create(&hc_globals.tick_thread, thd_attr, hc_tick_thread, NULL,
 						 hc_globals.pool);
 
-	if (!hc_globals.recv_thread || !hc_globals.tick_thread) {
+	switch_threadattr_create(&thd_attr, hc_globals.pool);
+	switch_threadattr_detach_set(thd_attr, 0);
+	switch_threadattr_stacksize_set(thd_attr, SWITCH_THREAD_STACKSIZE);
+	switch_thread_create(&hc_globals.subs_thread, thd_attr, hc_subs_thread, NULL,
+						 hc_globals.pool);
+
+	if (!hc_globals.recv_thread || !hc_globals.tick_thread || !hc_globals.subs_thread) {
 		hc_globals.transport_started = 0;
 		hc_dhac_live_stop();
 		return SWITCH_STATUS_FALSE;
@@ -963,6 +1000,10 @@ void hc_transport_stop(void)
 	hc_globals.proxy_started = 0;
 	hc_dhac_live_stop();
 
+	if (hc_globals.subs_thread) {
+		switch_thread_join(&st, hc_globals.subs_thread);
+		hc_globals.subs_thread = NULL;
+	}
 	if (hc_globals.tick_thread) {
 		switch_thread_join(&st, hc_globals.tick_thread);
 		hc_globals.tick_thread = NULL;

@@ -49,6 +49,14 @@
 int hc_dhac_config_build(dhac_config_t *out);
 
 /*
+ * Hot-reload the engine from the current configuration (member set, timers,
+ * keys). Returns DHAC_OK (0) on success, DHAC_ERR_RELOAD_DEFERRED when the new
+ * configuration asks for a transport tuple that cannot be applied live, or a
+ * negative dhac_err_t on failure (err_buf carries the reason).
+ */
+dhac_err_t hc_dhac_reload(char *err_buf, size_t err_len);
+
+/*
  * Create the libdhac context from the current configuration and log the
  * CFG_HASH cross-check (module vs library). The context is created with the
  * real I/O callbacks but stays passive: it is not ticked and its send_udp is

@@ -28,41 +28,31 @@
  * hc_takeover.c -- recovery/takeover integration for mod_handoff_cluster
  * (spec 10/11).
  *
- * Two responsibilities:
- *   1. formulaV2 (spec 10.2): turn the survivors' LOAD samples into a
- *      per-node quota, counted in sessions (channels), for the calls of a
- *      dead master. Deterministic on every node, so the shares partition the
- *      dead node's load.
- *   2. the hc_dead_master[] table and the async launch of
- *      mod_handoff_takeover, plus the takeover_start / takeover_done handlers.
+ * Responsibilities:
+ *   1. the hc_dead_master[] table -- a local bookkeeping view of the
+ *      recoveries the engine (libdhac) announced via on_failover_consider;
+ *   2. the async launch of mod_handoff_takeover and the takeover_start /
+ *      takeover_done handlers.
  *
- * The table is created ONLY by the cluster's own DEAD detection -- never by
- * an event. A manual `handoff_takeover takeover <uuid>` therefore publishes
- * no marker: the handlers match by source-switchs_uuid and ignore unknown
- * uuids.
+ * The quota itself (formulaV2) now lives in libdhac; this file no longer
+ * computes it. The table is created ONLY from the engine's failover-consider
+ * path -- never by an event. A manual `handoff_takeover takeover <uuid>`
+ * therefore publishes nothing: the handlers match by source-switchs_uuid and
+ * ignore unknown uuids.
  *
  * Locking: hc_globals.dead_lock guards the table; never peers_lock, never
  * fire an event while holding it. The takeover event handlers run on the
- * bgapi thread, the per-PULSE tick on the send thread, the add on the
- * handshake thread.
+ * bgapi thread, the add on the engine tick thread.
  */
 
 #include "mod_handoff_cluster.h"
 #include <dhac.h>
-#include <dhac_waterfill.h>
 
 #include <string.h>
-#include <stdlib.h>
 
 /* ------------------------------------------------------------------------- */
 /* helpers                                                                   */
 /* ------------------------------------------------------------------------- */
-
-static const char *hc_self_uuid(void)
-{
-	return hc_globals.uuid_norm[0] ? hc_globals.uuid_norm :
-		hc_globals.switchs_uuid;
-}
 
 static uint32_t hc_hb_ms(void)
 {
@@ -202,39 +192,6 @@ static void hc_dm_complete(const char *uuid, const char *reason)
 	}
 }
 
-/*
- * Per-PULSE tick: advance the fuse of every tracked death and complete the
- * ones whose takeover-ttl has expired. Called from the send path, exactly
- * once per cluster PULSE.
- */
-void hc_dead_master_tick(void)
-{
-	char expired[HC_MAX_DEAD_MASTERS][64];
-	int n_expired = 0;
-	uint64_t hb = hc_hb_ms();
-	uint64_t ttl = hc_ttl_ms();
-	int i;
-
-	switch_mutex_lock(hc_globals.dead_lock);
-	if (hc_globals.mk.finish_left > 0) {
-		hc_globals.mk.finish_left--;
-	}
-	for (i = 0; i < hc_globals.dead_master_count; i++) {
-		hc_dead_master_t *dm = &hc_globals.dead_masters[i];
-
-		dm->pulse_count++;
-		if ((uint64_t)dm->pulse_count * hb > ttl &&
-			n_expired < HC_MAX_DEAD_MASTERS) {
-			switch_copy_string(expired[n_expired++], dm->uuid, sizeof(expired[0]));
-		}
-	}
-	switch_mutex_unlock(hc_globals.dead_lock);
-
-	for (i = 0; i < n_expired; i++) {
-		hc_dm_complete(expired[i], "takeover-ttl");
-	}
-}
-
 void hc_dead_master_dump(switch_stream_handle_t *stream, int json)
 {
 	hc_dead_master_t snap[HC_MAX_DEAD_MASTERS];
@@ -282,189 +239,6 @@ void hc_dead_master_dump(switch_stream_handle_t *stream, int json)
 }
 
 /* ------------------------------------------------------------------------- */
-/* formulaV2 (spec 10.2)                                                     */
-/* ------------------------------------------------------------------------- */
-
-typedef struct hc_cand {
-	char uuid[64];
-	uint32_t node_id;
-	uint64_t weight;        /* (idle_x100)^2 * safe_capacity               */
-	uint32_t safe_capacity; /* floor(limit*0.95) - sess, >= 0              */
-	int active;
-} hc_cand_t;
-
-static int hc_cand_cmp(const void *a, const void *b)
-{
-	const hc_cand_t *x = (const hc_cand_t *)a;
-	const hc_cand_t *y = (const hc_cand_t *)b;
-
-	if (x->node_id < y->node_id) {
-		return -1;
-	}
-	if (x->node_id > y->node_id) {
-		return 1;
-	}
-	return 0;
-}
-
-static uint32_t hc_safe_capacity(uint32_t limit, uint32_t sess)
-{
-	uint32_t max_safe = (uint32_t)(((uint64_t)limit *
-									HC_FORMULA_MAX_SESS_RATIO_X100) / 100);
-
-	return max_safe > sess ? max_safe - sess : 0;
-}
-
-/*
- * Candidate set = self (if MASTER) + alive MASTER peers, filtered per
- * formulaV2. All values are the broadcast/sampled ones (self included), so
- * every node computes the same allocation map and the shares partition R.
- */
-static int hc_build_candidates(const char *dead_uuid, hc_cand_t *c, int max)
-{
-	int n = 0;
-	uint64_t now = hc_mono_ms();
-	uint64_t max_age = (uint64_t)(hc_globals.config.failure_threshold > 0 ?
-		hc_globals.config.failure_threshold : HC_DEF_FAILURE_THRESHOLD);
-	switch_hash_index_t *hi = NULL;
-
-	if (hc_globals.state == HC_STATE_MASTER && n < max &&
-		hc_globals.load_idle_pct != 0xFF) {
-		uint32_t idle = (uint32_t)hc_globals.load_idle_pct * 100; /* -> x100 */
-		uint32_t cap = hc_safe_capacity(hc_globals.load_session_limit,
-										hc_globals.local_sessions);
-
-		if (idle >= HC_FORMULA_MIN_CPU_IDLE_X100 &&
-			hc_globals.load_session_limit > 0 && cap > 0) {
-			memset(&c[n], 0, sizeof(c[n]));
-			switch_copy_string(c[n].uuid, hc_self_uuid(), sizeof(c[n].uuid));
-			c[n].node_id = hc_globals.node_id;
-			c[n].safe_capacity = cap;
-			c[n].weight = (uint64_t)idle * idle * cap;
-			n++;
-		}
-	}
-
-	if (hc_globals.peers && n < max) {
-		switch_mutex_lock(hc_globals.peers_lock);
-		for (hi = switch_core_hash_first(hc_globals.peers); hi && n < max;
-			 hi = switch_core_hash_next(&hi)) {
-			void *val = NULL;
-			hc_peer_t *p;
-			uint32_t cap;
-
-			switch_core_hash_this(hi, NULL, NULL, &val);
-			p = (hc_peer_t *)val;
-			if (!p || !p->alive || p->dead_declared || p->flapping) {
-				continue;
-			}
-			if (p->role != HC_STATE_MASTER || !p->load_valid) {
-				continue;
-			}
-			if (!strcmp(p->node_uuid, dead_uuid)) {
-				continue;
-			}
-			if (p->cpu_idle_x100 < HC_FORMULA_MIN_CPU_IDLE_X100 ||
-				p->session_limit == 0) {
-				continue;
-			}
-			if (hc_age_ms(now, p->last_seen_ms) > max_age) {
-				continue;
-			}
-			cap = hc_safe_capacity(p->session_limit,
-								   p->sessions_valid ? p->sessions : 0);
-			if (cap == 0) {
-				continue;
-			}
-			memset(&c[n], 0, sizeof(c[n]));
-			switch_copy_string(c[n].uuid, p->node_uuid, sizeof(c[n].uuid));
-			c[n].node_id = p->node_id;
-			c[n].safe_capacity = cap;
-			c[n].weight = (uint64_t)p->cpu_idle_x100 * p->cpu_idle_x100 * cap;
-			n++;
-		}
-		switch_mutex_unlock(hc_globals.peers_lock);
-	}
-
-	return n;
-}
-
-uint32_t hc_formula_quota(const char *dead_uuid, uint32_t lost_sessions,
-						  hc_redist_result_t *out)
-{
-	hc_cand_t cand[HC_MAX_NODES];
-	int n, i;
-	uint32_t R = lost_sessions;
-	uint64_t total_free = 0;
-	const char *self = hc_self_uuid();
-
-	memset(out, 0, sizeof(*out));
-	out->total = R;
-
-	n = hc_build_candidates(dead_uuid, cand, HC_MAX_NODES);
-	out->candidates = n;
-
-	qsort(cand, n, sizeof(cand[0]), hc_cand_cmp);
-
-	for (i = 0; i < n; i++) {
-		cand[i].active = (cand[i].safe_capacity > 0 && cand[i].weight > 0);
-		total_free += cand[i].safe_capacity;
-	}
-
-	/*
-	 * "No split" (redistribute-threshold): when R is small relative to the
-	 * fleet's free capacity, one node (max weight) takes the whole slot, so
-	 * the marker is a single recovery_from.
-	 */
-	if (n > 0 && total_free > 0 &&
-		(uint64_t)R * 100 <
-		(uint64_t)hc_globals.config.redistribute_threshold * total_free) {
-		int best = -1;
-
-		for (i = 0; i < n; i++) {
-			if (!cand[i].active) {
-				continue;
-			}
-			if (best < 0 || cand[i].weight > cand[best].weight ||
-				(cand[i].weight == cand[best].weight &&
-				 cand[i].node_id < cand[best].node_id)) {
-				best = i;
-			}
-		}
-		if (best >= 0) {
-			out->single = 1;
-			switch_copy_string(out->single_uuid, cand[best].uuid,
-							   sizeof(out->single_uuid));
-			out->unallocated = R > cand[best].safe_capacity ?
-				R - cand[best].safe_capacity : 0;
-			out->quota_self = !strcmp(cand[best].uuid, self) ? R : 0;
-			return out->quota_self;
-		}
-	}
-
-	/* weighted water-filling with overflow spill (spec 10.2) */
-	{
-		dhac_wf_node_t wf[HC_MAX_NODES];
-		uint32_t alloc[HC_MAX_NODES];
-
-		for (i = 0; i < n; i++) {
-			wf[i].node_id = cand[i].node_id;
-			wf[i].weight = cand[i].weight;
-			wf[i].safe_capacity = cand[i].safe_capacity;
-		}
-		out->unallocated = dhac_waterfill(wf, n, R, alloc);
-		for (i = 0; i < n; i++) {
-			if (!strcmp(cand[i].uuid, self)) {
-				out->quota_self = alloc[i];
-				break;
-			}
-		}
-	}
-
-	return out->quota_self;
-}
-
-/* ------------------------------------------------------------------------- */
 /* decision + async launch                                                   */
 /* ------------------------------------------------------------------------- */
 
@@ -502,94 +276,6 @@ void hc_takeover_launch(const char *dead_uuid, uint8_t type, uint32_t quota)
 						  "HAC: bgapi launch failed for %s\n", dead_uuid);
 	}
 	switch_safe_free(stream.data);
-}
-
-/*
- * Decide whether THIS node takes part in recovering dead_uuid and, if so, add
- * the marker entry and launch the async takeover. Called from the markers
- * declare tick for every unhandled dead MASTER.
- */
-void hc_takeover_consider(const char *dead_uuid, const hc_assignment_t *a)
-{
-	hc_peer_t snap;
-	hc_member_t *m;
-	hc_redist_result_t res;
-	uint32_t R = 0, quota = 0, node_id = 0;
-	uint8_t type;
-	int masters_alive = 0;
-	uint32_t max_tenure = 0;
-	int i;
-	const char *self = hc_self_uuid();
-
-	if (!a || zstr(dead_uuid)) {
-		return;
-	}
-
-	memset(&snap, 0, sizeof(snap));
-	if (hc_peer_snapshot(dead_uuid, &snap) == SWITCH_STATUS_SUCCESS) {
-		node_id = snap.node_id;
-		if (snap.sessions_valid) {
-			R = snap.sessions;
-		}
-	}
-	if ((m = hc_member_find(dead_uuid))) {
-		node_id = m->node_id;
-	}
-
-	for (i = 0; i < a->count; i++) {
-		if (a->role[i] == HC_STATE_MASTER) {
-			masters_alive++;
-			if (a->tenure[i] > max_tenure) {
-				max_tenure = a->tenure[i];
-			}
-		}
-	}
-
-	memset(&res, 0, sizeof(res));
-	if (masters_alive >= hc_globals.config.desired_masters) {
-		/*
-		 * The slot was refilled (6M+2S -> 6M+1S): only the promoted node
-		 * covers the dead master completely.
-		 */
-		if (hc_globals.tenure != max_tenure) {
-			return;
-		}
-		type = HC_TLV_RECOVERY_FROM;
-		quota = R;
-		res.single = 1;
-		res.total = R;
-		switch_copy_string(res.single_uuid, self, sizeof(res.single_uuid));
-	} else {
-		hc_formula_quota(dead_uuid, R, &res);
-		if (res.single) {
-			if (strcmp(res.single_uuid, self)) {
-				return;   /* another node takes the whole slot */
-			}
-			type = HC_TLV_RECOVERY_FROM;
-			quota = R;
-		} else {
-			if (res.quota_self == 0) {
-				return;   /* nothing to take on this node */
-			}
-			type = HC_TLV_RECOVERYS_FROM;
-			quota = res.quota_self;
-		}
-	}
-
-	if (!hc_dead_master_add(dead_uuid, node_id, type, quota)) {
-		return;   /* already tracking this death */
-	}
-
-	hc_takeover_launch(dead_uuid, type, quota);
-
-	if (type == HC_TLV_RECOVERY_FROM) {
-		hc_event_recovery_from("declare", dead_uuid, hc_globals.epoch, 0, NULL);
-	} else {
-		hc_event_recoverys_from("declare", dead_uuid, 1, hc_globals.epoch);
-	}
-	hc_event_redistribution(dead_uuid,
-							type == HC_TLV_RECOVERY_FROM ? "single" : "multi",
-							quota, res.total, res.unallocated, res.candidates);
 }
 
 /* ------------------------------------------------------------------------- */

@@ -12,7 +12,6 @@ standalone-библиотеку **libdhac** (`DHAC_1.0`).
 - Версия: `1.1.0` (протокол `v3`)
 - Родственный модуль: `mod_handoff_takeover` (исполнитель переноса сессий)
 - Ядро: `libdhac` (Deterministic High Availability Cluster)
-- Полная спецификация: [`mod_handoff_cluster_spec.md`](../../../../promts/HANDOFF/mod_handoff_cluster_spec.md)
 
 ---
 
@@ -192,12 +191,12 @@ skew ≤ 500 мс.
 
 ```bash
 # из корня дерева FreeSWITCH
-./src/mod/omnipbx/mod_handoff_cluster/build.sh
+./src/mod/applications/mod_handoff_cluster/build.sh
 make mod_handoff_cluster
 make mod_handoff_cluster-install
 
 # быстрая проверка синтаксиса без configure (системные заголовки FS)
-./src/mod/omnipbx/mod_handoff_cluster/build.sh --syntax-only
+./src/mod/applications/mod_handoff_cluster/build.sh --syntax-only
 ```
 
 `build.sh` обязателен: `modmake.rules` линкует только

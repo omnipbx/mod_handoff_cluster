@@ -586,6 +586,12 @@ typedef struct hc_globals {
 	volatile int transport_started;
 	/* libdhac observe tick (step 5b-1): 50 ms, parallel to the module engine */
 	switch_thread_t *tick_thread;
+	/*
+	 * DEST/subs sampler runs in its own low-priority thread (1 s): the
+	 * sofia.status.info call it makes is synchronous and must never block the
+	 * 50 ms engine tick (a stalled tick looks like SUSPECT/DEAD to peers).
+	 */
+	switch_thread_t *subs_thread;
 	switch_thread_t *membership_thread;
 	volatile int membership_started;
 
@@ -757,6 +763,9 @@ void hc_event_recoverys_from(const char *action, const char *from, int count,
 void hc_event_recovery_finish(const char *from, const char *mode,
 							  uint64_t duration_ms);
 void hc_event_rejoin(const char *action, const char *from);
+void hc_event_node_dead(const char *peer_uuid, uint32_t peer_node_id);
+void hc_event_safe_mode(const char *reason);
+void hc_event_quarantine(const char *action, const char *reason);
 
 /*
  * Clock skew. Fired for EVERY pulse in a drift zone (no rate limit -- the
@@ -871,7 +880,9 @@ void hc_markers_tick(const struct hc_assignment *a);
 void hc_markers_dump(switch_stream_handle_t *stream);
 const char *hc_markers_state_str(int state);
 
-/* hc_takeover.c (spec 10/11): formulaV2 quota, dead-master table, async launch */
+/* hc_takeover.c (spec 10/11): dead-master table, async launch.
+ * formulaV2 itself now lives in libdhac; the quota arrives via
+ * on_failover_consider. */
 typedef struct hc_redist_result {
 	uint32_t quota_self;   /* allocations[self], sessions (channels)         */
 	uint32_t total;        /* R: lost sessions of the dead master            */
@@ -881,15 +892,11 @@ typedef struct hc_redist_result {
 	char single_uuid[64];  /* the node that takes the whole slot when single */
 } hc_redist_result_t;
 
-uint32_t hc_formula_quota(const char *dead_uuid, uint32_t lost_sessions,
-						  hc_redist_result_t *out);
-void hc_takeover_consider(const char *dead_uuid, const struct hc_assignment *a);
 void hc_takeover_launch(const char *dead_uuid, uint8_t type, uint32_t quota);
 switch_status_t hc_takeover_bind(void);
 void hc_takeover_unbind(void);
 int  hc_dead_master_add(const char *uuid, uint32_t node_id, uint8_t type, uint32_t quota);
 void hc_dead_master_remove(const char *uuid);
-void hc_dead_master_tick(void);
 void hc_dead_master_dump(switch_stream_handle_t *stream, int json);
 void hc_event_redistribution(const char *target, const char *mode, uint32_t quota,
 							 uint32_t total, uint32_t unallocated, int candidates);

@@ -38,6 +38,7 @@
  */
 
 #include "mod_handoff_cluster.h"
+#include "hc_dhac.h"
 
 /*
  * Module version. Kept separate from `status` so monitoring can poll it
@@ -651,11 +652,31 @@ switch_status_t hc_api_reload(switch_stream_handle_t *stream)
 		}
 	}
 
-	/* re-derive the group key and resolve the new member list */
-	status = hc_transport_apply_config();
+	/*
+	 * Hand the new configuration to the authoritative engine (libdhac): it
+	 * rebuilds the member set, timers and keys, and the peer mirror prunes the
+	 * members that were removed. A changed transport tuple (interface/port/
+	 * mode/group) cannot be applied live and comes back as deferred.
+	 */
+	{
+		char reload_err[256];
+		dhac_err_t rrc;
 
-	/* members removed from the config must disappear from the peer table */
-	pruned = hc_transport_prune_peers();
+		reload_err[0] = '\0';
+		rrc = hc_dhac_reload(reload_err, sizeof(reload_err));
+		if (rrc == DHAC_ERR_RELOAD_DEFERRED) {
+			deferred = 1;
+			status = SWITCH_STATUS_SUCCESS;
+		} else if (rrc == DHAC_OK) {
+			status = SWITCH_STATUS_SUCCESS;
+		} else {
+			status = SWITCH_STATUS_FALSE;
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+							  "HAC: engine reload failed: %s\n",
+							  reload_err[0] ? reload_err : "see the log");
+		}
+	}
+	pruned = 0;
 
 	/* remember that the file asks for a transport tuple we cannot apply live */
 	hc_globals.transport_deferred = deferred;

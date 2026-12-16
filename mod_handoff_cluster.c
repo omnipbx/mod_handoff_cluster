@@ -60,8 +60,13 @@ hc_globals_t hc_globals;
 
 static const char *hc_get_var(const char *name)
 {
-	const char *val = switch_core_get_variable_dup(name);
-	return val;
+	/*
+	 * switch_core_get_variable() returns a BORROWED pointer into the core var
+	 * store -- no allocation. switch_core_get_variable_dup() strdup()s and the
+	 * result was never freed (the caller copies it into hc_globals), leaking
+	 * one buffer per load/reload.
+	 */
+	return switch_core_get_variable(name);
 }
 
 /*

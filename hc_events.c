@@ -545,8 +545,66 @@ void hc_event_rejoin(const char *action, const char *from)
 	hc_fire_event(HC_EVENT_REJOIN, ev);
 }
 
+/* ------------------------------------------------------------------------- */
+/* Node dead / safe mode / quarantine                                        */
+/* ------------------------------------------------------------------------- */
+
 /*
- * Redistribution (spec 10/11): the formulaV2 quota this node computed for a
+	* A MASTER was declared DEAD by the failure detector. This is the FD verdict
+	* only; the recovery marker (recovery_from/recoverys_from) is published by the
+	* failover-consider path and reported as handoff_cluster::redistribution.
+	*/
+void hc_event_node_dead(const char *peer_uuid, uint32_t peer_node_id)
+{
+	switch_event_t *ev = hc_event_new(HC_EVENT_NODE_DEAD);
+
+	if (!ev) {
+		return;
+	}
+
+	hc_event_add_uuid(ev, "HAC-Peer-UUID", peer_uuid);
+	hc_event_addf(ev, "HAC-Peer-Node-Id", "%08x", peer_node_id);
+
+	hc_fire_event(HC_EVENT_NODE_DEAD, ev);
+}
+
+/*
+	* The engine forced SAFE_MODE (e.g. an unrecoverable identity/anchor conflict
+	* or an out-of-bounds clock). The node stops participating until it is fixed.
+	*/
+void hc_event_safe_mode(const char *reason)
+{
+	switch_event_t *ev = hc_event_new(HC_EVENT_SAFE_MODE);
+
+	if (!ev) {
+		return;
+	}
+
+	switch_event_add_header_string(ev, SWITCH_STACK_BOTTOM, "HAC-Reason",
+								   zstr(reason) ? "safe-mode" : reason);
+
+	hc_fire_event(HC_EVENT_SAFE_MODE, ev);
+}
+
+/* action: on | off ; reason: operator text or "-" */
+void hc_event_quarantine(const char *action, const char *reason)
+{
+	switch_event_t *ev = hc_event_new(HC_EVENT_QUARANTINE);
+
+	if (!ev) {
+		return;
+	}
+
+	switch_event_add_header_string(ev, SWITCH_STACK_BOTTOM, "HAC-Action",
+								   zstr(action) ? "-" : action);
+	switch_event_add_header_string(ev, SWITCH_STACK_BOTTOM, "HAC-Reason",
+								   zstr(reason) ? "-" : reason);
+
+	hc_fire_event(HC_EVENT_QUARANTINE, ev);
+}
+
+/*
+	* Redistribution (spec 10/11): the formulaV2 quota this node computed for a
  * dead master's recovery. HAC-Quota is this node's share (sessions/channels);
  * HAC-Total is R (the dead node's lost sessions); HAC-Unallocated is the tail
  * the fleet could not take; HAC-Mode is single|multi.

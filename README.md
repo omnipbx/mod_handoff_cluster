@@ -12,7 +12,6 @@ lives in the standalone **libdhac** library (`DHAC_1.0`).
 - Version: `1.1.0` (protocol `v3`)
 - Sibling module: `mod_handoff_takeover` (session transfer executor)
 - Core: `libdhac` (Deterministic High Availability Cluster)
-- Full specification: [`mod_handoff_cluster_spec.md`](../../../../promts/HANDOFF/mod_handoff_cluster_spec.md)
 
 ---
 
@@ -192,12 +191,12 @@ asynchronously (`bgapi`), subscribing to `handoff_takeover::takeover_start` /
 
 ```bash
 # from the FreeSWITCH source root
-./src/mod/omnipbx/mod_handoff_cluster/build.sh
+./src/mod/applications/mod_handoff_cluster/build.sh
 make mod_handoff_cluster
 make mod_handoff_cluster-install
 
 # fast syntax check without configure (system FS headers)
-./src/mod/omnipbx/mod_handoff_cluster/build.sh --syntax-only
+./src/mod/applications/mod_handoff_cluster/build.sh --syntax-only
 ```
 
 `build.sh` is required: `modmake.rules` links only `mod_handoff_cluster.c`, so

@@ -303,6 +303,8 @@ static int hc_dhac_get_endpoints_cb(void *ud, dhac_endpoint_t *out_eps, int max_
 	if (!out_eps || max_eps <= 0) {
 		return 0;
 	}
+	/* the subs thread publishes the cache under the same mutex */
+	switch_mutex_lock(hc_globals.mutex);
 	for (i = 0; i < (int)hc_globals.local_sub_count && n < max_eps; i++) {
 		hc_dest_sub_t *s = &hc_globals.local_subs[i];
 		dhac_endpoint_t *e = &out_eps[n];
@@ -315,6 +317,7 @@ static int hc_dhac_get_endpoints_cb(void *ud, dhac_endpoint_t *out_eps, int max_
 		switch_copy_string(e->wss_uri, s->wss_bind_uri, sizeof(e->wss_uri));
 		n++;
 	}
+	switch_mutex_unlock(hc_globals.mutex);
 	return n;
 }
 
@@ -369,27 +372,61 @@ static void hc_dhac_dispatch(const hc_dhac_evq_item_t *it)
 {
 	if (it->kind == 1) {
 		/*
-		 * Session-transfer launch (spec 10/11). The cluster computes the
-		 * quota per node; the DB claim in mod_handoff_takeover is the arbiter.
-		 *   - Case A (single): the slot was refilled by a promoted SLAVE.
-		 *     ONLY that node (single_uuid) acts, with a full transfer
-		 *     (`takeover <uuid>`, no quota). No race.
+		 * Session-transfer launch (spec 10/11). libdhac already ran formulaV2
+		 * for this dead MASTER; the DB claim in mod_handoff_takeover is the
+		 * arbiter.   - Case A (single): the slot was refilled by a promoted
+		 * SLAVE or a single candidate -- ONLY the designated node acts. If the
+		 * share is capped below the whole slot (safe_capacity) it goes out as a
+		 * quota'd multi marker, otherwise as a full single marker.
 		 *   - Case B (multi): every MASTER with a positive share acts with its
-		 *     own `takeover <uuid> <quota>`; in the redistribute-threshold
-		 *     regime several nodes may take the whole slot -- the claim
-		 *     serialises them (first wins).
+		 *     own `takeover <uuid> <quota>`; several nodes may take the whole
+		 *     slot -- the claim serialises them (first wins).
 		 */
 		const char *self = hc_globals.switchs_uuid;
+		uint32_t node_id = 0;
+		hc_member_t *m;
+
+		/* the failover-consider record carries no node id; resolve it */
+		if ((m = hc_member_find(it->peer_uuid))) {
+			node_id = m->node_id;
+		}
+
+		/* announce the computed share even when this node takes nothing */
+		hc_event_redistribution(it->peer_uuid,
+								it->redist.single ? "single" : "multi",
+								it->redist.quota_self, it->redist.total,
+								it->redist.unallocated, it->redist.candidates);
 
 		if (it->redist.single) {
-			if (!zstr(it->redist.single_uuid) &&
-				!strcmp(it->redist.single_uuid, self)) {
-				hc_takeover_launch(it->peer_uuid, 0x02, 0);
+			if (zstr(it->redist.single_uuid) ||
+				strcmp(it->redist.single_uuid, self)) {
+				return;   /* another node takes the slot */
+			}
+			if (it->redist.quota_self > 0 &&
+				it->redist.quota_self < it->redist.total) {
+				/* safe_capacity capped the share: quota'd multi marker */
+				if (hc_dead_master_add(it->peer_uuid, node_id,
+									   HC_TLV_RECOVERYS_FROM,
+									   it->redist.quota_self)) {
+					hc_takeover_launch(it->peer_uuid, HC_TLV_RECOVERYS_FROM,
+									   it->redist.quota_self);
+				}
+			} else {
+				/* full slot: single marker, no quota (takeover <src>) */
+				if (hc_dead_master_add(it->peer_uuid, node_id,
+									   HC_TLV_RECOVERY_FROM,
+									   it->redist.total)) {
+					hc_takeover_launch(it->peer_uuid, HC_TLV_RECOVERY_FROM, 0);
+				}
 			}
 			return;
 		}
 		if (it->redist.quota_self > 0) {
-			hc_takeover_launch(it->peer_uuid, 0x03, it->redist.quota_self);
+			if (hc_dead_master_add(it->peer_uuid, node_id,
+								   HC_TLV_RECOVERYS_FROM, it->redist.quota_self)) {
+				hc_takeover_launch(it->peer_uuid, HC_TLV_RECOVERYS_FROM,
+								   it->redist.quota_self);
+			}
 		}
 		return;
 	}
@@ -405,7 +442,12 @@ static void hc_dhac_dispatch(const hc_dhac_evq_item_t *it)
 		hc_event_role((hc_state_t)it->new_state, it->epoch, it->assignment, 0, 0);
 		break;
 	case DHAC_EV_NODE_DEAD:
-		hc_dead_master_add(it->peer_uuid, it->peer_node_id, 0, 0);
+		/*
+		 * DEAD is a derived FD view. The recovery marker (dead_masters[]) is
+		 * created by the failover-consider path (kind == 1), not here; this
+		 * only announces the transition to ESL consumers.
+		 */
+		hc_event_node_dead(it->peer_uuid, it->peer_node_id);
 		break;
 	case DHAC_EV_SKEW:
 		hc_event_skew(it->peer_uuid, it->peer_node_id, it->skew_delta_ms,
@@ -424,10 +466,21 @@ static void hc_dhac_dispatch(const hc_dhac_evq_item_t *it)
 		hc_event_recoverys_from("declare", it->peer_uuid, 1, it->epoch);
 		break;
 	case DHAC_EV_RECOVERY_FINISH:
+		/* the engine finished this recovery: withdraw the local marker too */
+		hc_dead_master_remove(it->peer_uuid);
 		hc_event_recovery_finish(it->peer_uuid, "-", 0);
 		break;
 	case DHAC_EV_REJOIN:
 		hc_event_rejoin("rejoin", it->peer_uuid);
+		break;
+	case DHAC_EV_SAFE_MODE:
+		hc_event_safe_mode(it->reason);
+		break;
+	case DHAC_EV_QUARANTINE_ON:
+		hc_event_quarantine("on", it->reason);
+		break;
+	case DHAC_EV_QUARANTINE_OFF:
+		hc_event_quarantine("off", it->reason);
 		break;
 	case DHAC_EV_REDISTRIBUTION:
 		hc_event_redistribution(it->redist.single_uuid,
@@ -648,6 +701,48 @@ static void hc_dhac_peers_update(const dhac_peer_view_t *pv, int n, uint64_t now
 			switch_copy_string(p->node_ip, v->node_ip, sizeof(p->node_ip));
 		}
 	}
+
+	/*
+		* Drop peers that are no longer in the engine's view -- after a `reload`
+		* that removed a <member>, or a node the engine forgot. Collect the stale
+		* keys first (deleting mid-iteration would free the current hash node).
+		*/
+	{
+		switch_hash_index_t *hi = NULL;
+		char stale[DHAC_MAX_NODES][64];
+		int n_stale = 0, k;
+
+		for (hi = switch_core_hash_first(hc_globals.peers); hi;
+			 hi = switch_core_hash_next(&hi)) {
+			void *val = NULL;
+			hc_peer_t *p;
+			int found = 0;
+
+			switch_core_hash_this(hi, NULL, NULL, &val);
+			p = (hc_peer_t *)val;
+			if (!p) {
+				continue;
+			}
+			for (k = 0; k < n; k++) {
+				if (!strcmp(p->node_uuid, pv[k].node_uuid)) {
+					found = 1;
+					break;
+				}
+			}
+			if (!found && n_stale < DHAC_MAX_NODES) {
+				switch_copy_string(stale[n_stale++], p->node_uuid,
+								   sizeof(stale[0]));
+			}
+		}
+		for (k = 0; k < n_stale; k++) {
+			void *val = switch_core_hash_find(hc_globals.peers, stale[k]);
+
+			if (val) {
+				switch_core_hash_delete(hc_globals.peers, stale[k]);
+				free(val);
+			}
+		}
+	}
 	switch_mutex_unlock(hc_globals.peers_lock);
 }
 
@@ -695,11 +790,22 @@ static void hc_dhac_mirror(uint64_t now)
 	 * Forward the operator maintenance intent to the engine (it is the
 	 * authoritative state machine now). Push only on change: set_maintenance()
 	 * fires MAINTENANCE_ON/OFF on every call.
+	 *
+	 * A cloned node (maint_conflict) must NOT be published as MAINTENANCE:
+	 * latch SAFE_MODE (sentinel 2) until the conflict is cleared, then push the
+	 * real intent. See hc_dhac_live_start() for why the check is on
+	 * maint_conflict and not on HC_STATE_SAFE_MODE.
 	 */
 	{
 		int want = hc_globals.maint_intent ? 1 : 0;
 
-		if (want != hc_dhac_maint_pushed) {
+		if (hc_globals.maint_conflict) {
+			if (hc_dhac_maint_pushed != 2) {
+				dhac_ctx_set_safe_mode(hc_dhac_ctx,
+									   "maintenance-anchor-conflict");
+				hc_dhac_maint_pushed = 2;
+			}
+		} else if (want != hc_dhac_maint_pushed) {
 			dhac_ctx_set_maintenance(hc_dhac_ctx, want);
 			hc_dhac_maint_pushed = want;
 		}
@@ -791,6 +897,41 @@ void hc_dhac_shadow_stop(void)
 	}
 }
 
+dhac_err_t hc_dhac_reload(char *err_buf, size_t err_len)
+{
+	dhac_config_t cfg;
+	dhac_err_t rc;
+
+	if (err_buf && err_len) {
+		err_buf[0] = '\0';
+	}
+	if (!hc_dhac_ctx) {
+		/* engine not created yet: build it from the new configuration */
+		return hc_dhac_shadow_start() == SWITCH_STATUS_SUCCESS ?
+			DHAC_OK : DHAC_ERR_CONFIG;
+	}
+	if (hc_dhac_config_build(&cfg) != 0) {
+		if (err_buf && err_len) {
+			switch_copy_string(err_buf, "config build failed", err_len);
+		}
+		return DHAC_ERR_CONFIG;
+	}
+	if (hc_dhac_lock) {
+		switch_mutex_lock(hc_dhac_lock);
+	}
+	rc = dhac_ctx_reload(hc_dhac_ctx, &cfg, err_buf, err_len);
+	if (hc_dhac_lock) {
+		switch_mutex_unlock(hc_dhac_lock);
+	}
+	/*
+	 * A fresh config may have reset the engine's maintenance/quarantine view;
+	 * force the mirror to re-push the operator intent on the next tick.
+	 */
+	hc_dhac_maint_pushed = -1;
+	hc_dhac_quar_pushed = -1;
+	return rc;
+}
+
 void hc_dhac_live_start(void)
 {
 	if (!hc_dhac_ctx || hc_dhac_live) {
@@ -802,8 +943,20 @@ void hc_dhac_live_start(void)
 	 * A node parked by an anchor at load must publish role=MAINTENANCE from the
 	 * very first pulse, so seed the engine before the first tick. Only push when
 	 * the intent is set: set_maintenance(0) would fire a spurious OFF event.
+	 *
+	 * A CLONED node (anchor identity mismatch, maint_conflict) is different: it
+	 * must stay in SAFE_MODE and out of service until the operator runs
+	 * `maintenance reinit`. The anchor sets maint_intent=1, so guard it here
+	 * (and in the mirror) to avoid publishing the clone as MAINTENANCE. The
+	 * sentinel 2 latches SAFE_MODE until the conflict is cleared. The check is
+	 * on maint_conflict only: SAFE_MODE is a hard latch inside the engine, and
+	 * `maintenance reinit` clears the conflict BEFORE restarting the transport,
+	 * so keying on HC_STATE_SAFE_MODE here would trap the recovered node.
 	 */
-	if (hc_globals.maint_intent) {
+	if (hc_globals.maint_conflict) {
+		dhac_ctx_set_safe_mode(hc_dhac_ctx, "maintenance-anchor-conflict");
+		hc_dhac_maint_pushed = 2;
+	} else if (hc_globals.maint_intent) {
 		dhac_ctx_set_maintenance(hc_dhac_ctx, 1);
 		hc_dhac_maint_pushed = 1;
 	} else {
@@ -825,6 +978,8 @@ void hc_dhac_live_stop(void)
 		return;
 	}
 	hc_dhac_live = 0;
+	/* drain the last tick's events so they are not silently dropped */
+	hc_dhac_evq_drain();
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
 					  "HAC/dhac: engine stopped\n");
 }
