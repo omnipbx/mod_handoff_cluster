@@ -625,6 +625,16 @@ int hc_dhac_config_build(dhac_config_t *out)
 						   sizeof(out->observer_multicast_address));
 	}
 
+	/*
+	 * Boot identity: libdhac derives boot_id from boot_nonce so a reload (new
+	 * ctx) gets a fresh replay-guard namespace while a peer that merely restarts
+	 * its seq cannot be mistaken for a replay. Combine wall+mono clock with the
+	 * config address so consecutive builds (create/reload) differ even within
+	 * the same millisecond.
+	 */
+	out->boot_nonce = hc_wall_ms() ^ (hc_mono_ms() << 1) ^
+		(uint64_t)(uintptr_t)out;
+
 	/* members */
 	k = 0;
 	for (m = c->members; m && k < DHAC_MAX_NODES; m = m->next) {
