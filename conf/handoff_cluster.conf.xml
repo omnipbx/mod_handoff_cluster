@@ -7,6 +7,13 @@
 	  Полная спецификация: promts/HANDOFF/mod_handoff_cluster_spec.md
 	-->
 
+	<!-- Топология узла (spec 300): TopoID FS<Region:0-F><AZ:0-F><Slot:00-3F>,
+	     упаковывается в 16 бит (dhac_topo_t) и присутствует в КАЖДОМ пульсе
+	     кодека 0x30 (TLV TOPO 0x0D) — и member-пульсе, и proxy-пульсе.
+	     region="0..15", az="0..15", slot="0..63". Без тега => DHAC_TOPO_INVALID. 
+		 type="slot/az-proxy/region-proxy" -->
+	<topo region="0" az="0" slot="62" type="slot"/>
+
 	<!-- Группа узлов: один инстанс FreeSWITCH = одна группа.
 	     interface — интерфейс, на котором живёт multicast/unicast пульса.
 	     Тестовый стенд: node01..node08, 192.168.92.101-108.

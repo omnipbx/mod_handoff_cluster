@@ -334,11 +334,12 @@ switch_status_t hc_api_status(switch_stream_handle_t *stream, int json)
 	}
 
 	stream->write_function(stream,
-		"transport: iface=%s ip=%s mode=%s multicast=%s:%d started=%s "
+		"transport: iface=%s ip=%s mode=%s multicast=%s:%d mcast_rx=%s started=%s "
 		"packets_sent=%llu packets_recv=%llu dup=%llu garbage=%llu hmac_fail=%llu\n",
 		c->interface ? c->interface : "", hc_globals.iface_ip,
 		c->unicast_only ? "unicast" : "multicast",
 		c->multicast_address ? c->multicast_address : "-", c->port,
+		hc_globals.mcast_rx_sock ? "up" : "off",
 		hc_globals.transport_started ? "yes" : "no",
 		(unsigned long long)hc_globals.packets_sent,
 		(unsigned long long)hc_globals.packets_recv,

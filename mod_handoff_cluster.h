@@ -53,13 +53,17 @@
  * v3: binary envelope (hc_pulse.h, spec 21); the textual v2 ("HAC...")
  * is no longer produced and is only recognised to report a mixed cluster.
  */
-#define HC_PROTO_VER 3
+#define HC_PROTO_VER DHAC_PROTO_VERSION
 
-/* Limits */
-#define HC_MAX_NODES 64
-#define HC_MAX_RECOVERY_FROM 8
-#define HC_MAX_PULSE HC_PULSE_MAX_LEN   /* 1400, spec 21.6 */
-#define HC_HASH_HEX_LEN 17   /* 8 bytes -> 16 hex chars + NUL */
+/*
+ * Limits are taken from the authoritative libdhac definitions (dhac.h, pulled
+ * in via hc_pulse.h), so the module and the library can never disagree.
+ * HC_PULSE_MAX_LEN already aliases DHAC_PULSE_MAX_LEN.
+ */
+#define HC_MAX_NODES          DHAC_MAX_NODES
+#define HC_MAX_RECOVERY_FROM  DHAC_MAX_RECOVERY_FROM
+#define HC_MAX_PULSE          HC_PULSE_MAX_LEN          /* 1400, spec 21.6 */
+#define HC_HASH_HEX_LEN       DHAC_HASH_HEX_LEN         /* 8 bytes -> 16 hex + NUL */
 
 /*
  * DEST sub-items cadence (spec 21.5): how many cluster PULSEs between two
@@ -146,20 +150,23 @@
 #define HC_STATE_ACTION_TIMEOUT_MAX_MS 60000
 #define HC_STATE_ACTION_OP_LEN 16
 
-/* Node states (spec 2.3) */
-typedef enum {
-	HC_STATE_BOOT = 0,
-	HC_STATE_STARTING,
-	HC_STATE_PROPOSED_MASTER,
-	HC_STATE_PROPOSED_SLAVE,
-	HC_STATE_MASTER,
-	HC_STATE_SLAVE,
-	HC_STATE_MAINTENANCE,
-	HC_STATE_SAFE_MODE,
-	HC_STATE_DECLARED_HUNG,
-	HC_STATE_QUARANTINE,
-	HC_STATE_UNKNOWN = 99
-} hc_state_t;
+/*
+ * Node states (spec 2.3): the same values as dhac_state_t (dhac.h). The module
+ * keeps its HC_STATE_* spellings, aliased onto the authoritative enum, so the
+ * wire byte (dhac_state_to_byte) and the role map cannot diverge.
+ */
+typedef dhac_state_t hc_state_t;
+#define HC_STATE_BOOT            DHAC_STATE_BOOT
+#define HC_STATE_STARTING        DHAC_STATE_STARTING
+#define HC_STATE_PROPOSED_MASTER DHAC_STATE_PROPOSED_MASTER
+#define HC_STATE_PROPOSED_SLAVE  DHAC_STATE_PROPOSED_SLAVE
+#define HC_STATE_MASTER          DHAC_STATE_MASTER
+#define HC_STATE_SLAVE           DHAC_STATE_SLAVE
+#define HC_STATE_MAINTENANCE     DHAC_STATE_MAINTENANCE
+#define HC_STATE_SAFE_MODE       DHAC_STATE_SAFE_MODE
+#define HC_STATE_DECLARED_HUNG   DHAC_STATE_DECLARED_HUNG
+#define HC_STATE_QUARANTINE      DHAC_STATE_QUARANTINE
+#define HC_STATE_UNKNOWN         DHAC_STATE_UNKNOWN
 
 /* Custom event subclasses (spec 13.1) */
 #define HC_EVENT_DEBUG_CHANGED  "handoff_cluster::debug_changed"
@@ -411,6 +418,21 @@ typedef struct hc_config {
 	 * values are running different cluster configurations (spec 21.5). */
 	uint8_t cfg_hash[8];
 	int cfg_hash_set;
+
+	/*
+	 * spec 300: local TopoID FS<Region:0-F><AZ:0-F><Slot:00-3F>, carried in
+	 * every codec-0x30 pulse as the TOPO TLV. Not part of cfg_hash (it is a
+	 * per-node property). DHAC_TOPO_INVALID when <topo> is absent.
+	 */
+	dhac_topo_t topo;
+	int topo_set;
+	/*
+	 * Node kind carried with the TopoID (dhac_topo.h). This module is a
+	 * FreeSWITCH slot node, so it is always DHAC_TOPO_TYPE_SLOT; the XML
+	 * type= attribute is validated against that and any other value is
+	 * rejected.
+	 */
+	uint8_t topo_type;
 } hc_config_t;
 
 /*
@@ -573,6 +595,15 @@ typedef struct hc_globals {
 	switch_socket_t *sock;
 	switch_sockaddr_t *mcast_addr;
 	switch_sockaddr_t *bind_addr;
+	/*
+	 * Multicast RX socket (multicast mode only): bound to 0.0.0.0:port and
+	 * joined to the group via iface_ip. A socket bound to the unicast
+	 * iface_ip does NOT receive group datagrams on Linux, so multicast
+	 * PULSE is read from here while `sock` keeps unicast (probes/STATE) and
+	 * all transmission (spec: bind = probe source; IP_MULTICAST_IF = egress).
+	 */
+	switch_socket_t *mcast_rx_sock;
+	switch_sockaddr_t *mcast_rx_bind_addr;
 	char iface_ip[32];
 	/*
 	 * Where iface_ip came from (spec 3.2): "self-node-ip" when it was taken

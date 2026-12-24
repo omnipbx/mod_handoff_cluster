@@ -634,7 +634,50 @@ static void *SWITCH_THREAD_FUNC hc_recv_thread(switch_thread_t *thread, void *ob
 		size_t len = sizeof(buf);
 		char src[64];
 		uint16_t src_port = 0;
+		switch_socket_t *rd = NULL;
 
+#ifndef WIN32
+		/*
+		 * Listen on BOTH sockets in multicast mode: `sock` (iface_ip) for
+		 * unicast probes/STATE/fallback, `mcast_rx_sock` (0.0.0.0) for the
+		 * group PULSEs. In unicast mode only `sock` exists.
+		 */
+		{
+			struct pollfd pfds[2];
+			switch_os_socket_t os_fd = 0;
+			int nfds = 0, rc;
+
+			if (switch_os_sock_get(&os_fd, hc_globals.sock) == SWITCH_STATUS_SUCCESS) {
+				pfds[nfds].fd = os_fd;
+				pfds[nfds].events = POLLIN;
+				pfds[nfds].revents = 0;
+				nfds++;
+			}
+			if (hc_globals.mcast_rx_sock &&
+				switch_os_sock_get(&os_fd, hc_globals.mcast_rx_sock) == SWITCH_STATUS_SUCCESS) {
+				pfds[nfds].fd = os_fd;
+				pfds[nfds].events = POLLIN;
+				pfds[nfds].revents = 0;
+				nfds++;
+			}
+			if (nfds == 0) {
+				switch_sleep(50 * 1000);
+				continue;
+			}
+			rc = poll(pfds, (nfds_t)nfds, 500);
+			if (rc <= 0) {
+				continue;
+			}
+			/* multicast socket first, then the unicast one */
+			if (nfds > 1 && (pfds[1].revents & POLLIN)) {
+				rd = hc_globals.mcast_rx_sock;
+			} else if (pfds[0].revents & POLLIN) {
+				rd = hc_globals.sock;
+			} else {
+				continue;
+			}
+		}
+#else
 		{
 			switch_os_socket_t os_sock = 0;
 			int rc;
@@ -647,10 +690,12 @@ static void *SWITCH_THREAD_FUNC hc_recv_thread(switch_thread_t *thread, void *ob
 			if (rc <= 0) {
 				continue;
 			}
+			rd = hc_globals.sock;
 		}
+#endif
 
 		memset(buf, 0, sizeof(buf));
-		if (switch_socket_recvfrom(from, hc_globals.sock, 0, buf, &len) != SWITCH_STATUS_SUCCESS ||
+		if (switch_socket_recvfrom(from, rd, 0, buf, &len) != SWITCH_STATUS_SUCCESS ||
 			len == 0) {
 			continue;
 		}
@@ -732,6 +777,20 @@ static switch_status_t hc_socket_open(void)
 							  hc_globals.config.multicast_address);
 			return SWITCH_STATUS_FALSE;
 		}
+#ifndef WIN32
+		/*
+		 * The multicast RX socket binds INADDR_ANY, not iface_ip: a socket
+		 * bound to the unicast address does not receive datagrams addressed
+		 * to the group (the kernel matches rcv_saddr against the group).
+		 */
+		if (switch_sockaddr_info_get(&hc_globals.mcast_rx_bind_addr, "0.0.0.0",
+									 SWITCH_UNSPEC, (switch_port_t)hc_globals.config.port,
+									 0, hc_globals.pool) != SWITCH_STATUS_SUCCESS) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+							  "HAC: cannot resolve wildcard bind address\n");
+			return SWITCH_STATUS_FALSE;
+		}
+#endif
 	}
 
 	if (switch_socket_create(&hc_globals.sock, AF_INET, SOCK_DGRAM, 0,
@@ -745,6 +804,7 @@ static switch_status_t hc_socket_open(void)
 
 	if (!hc_globals.config.unicast_only) {
 #ifndef WIN32
+		/* multicast egress interface; the group is joined on the RX socket */
 		{
 			switch_os_socket_t os_fd;
 			struct in_addr mif;
@@ -759,7 +819,7 @@ static switch_status_t hc_socket_open(void)
 								  hc_globals.iface_ip, strerror(errno));
 			}
 		}
-#endif
+#else
 		if (switch_mcast_join(hc_globals.sock, hc_globals.mcast_addr,
 							  hc_globals.bind_addr, NULL) != SWITCH_STATUS_SUCCESS) {
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
@@ -772,6 +832,7 @@ static switch_status_t hc_socket_open(void)
 		}
 		ttl = hc_globals.config.ttl > 0 ? hc_globals.config.ttl : 1;
 		switch_mcast_hops(hc_globals.sock, (uint8_t)ttl);
+#endif
 	}
 
 	if (switch_socket_bind(hc_globals.sock, hc_globals.bind_addr) != SWITCH_STATUS_SUCCESS) {
@@ -782,6 +843,50 @@ static switch_status_t hc_socket_open(void)
 		hc_globals.sock = NULL;
 		return SWITCH_STATUS_FALSE;
 	}
+
+#ifndef WIN32
+	/*
+	 * Multicast RX socket: INADDR_ANY:port + SO_REUSEADDR + join on iface_ip.
+	 * The unicast socket (bound to iface_ip) keeps probes/STATE; this one
+	 * receives the group PULSEs.
+	 */
+	if (!hc_globals.config.unicast_only) {
+		if (switch_socket_create(&hc_globals.mcast_rx_sock, AF_INET, SOCK_DGRAM, 0,
+								 hc_globals.pool) != SWITCH_STATUS_SUCCESS) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+							  "HAC: multicast RX socket create failed\n");
+			switch_socket_close(hc_globals.sock);
+			hc_globals.sock = NULL;
+			return SWITCH_STATUS_FALSE;
+		}
+		switch_socket_opt_set(hc_globals.mcast_rx_sock, SWITCH_SO_REUSEADDR, 1);
+		if (switch_socket_bind(hc_globals.mcast_rx_sock,
+							   hc_globals.mcast_rx_bind_addr) != SWITCH_STATUS_SUCCESS) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+							  "HAC: multicast RX bind failed (0.0.0.0:%d)\n",
+							  hc_globals.config.port);
+			switch_socket_close(hc_globals.mcast_rx_sock);
+			hc_globals.mcast_rx_sock = NULL;
+			switch_socket_close(hc_globals.sock);
+			hc_globals.sock = NULL;
+			return SWITCH_STATUS_FALSE;
+		}
+		if (switch_mcast_join(hc_globals.mcast_rx_sock, hc_globals.mcast_addr,
+							  hc_globals.bind_addr, NULL) != SWITCH_STATUS_SUCCESS) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+							  "HAC: multicast join failed (%s on %s); "
+							  "set mode=\"unicast\" to use unicast gossip only\n",
+							  hc_globals.config.multicast_address, hc_globals.iface_ip);
+			switch_socket_close(hc_globals.mcast_rx_sock);
+			hc_globals.mcast_rx_sock = NULL;
+			switch_socket_close(hc_globals.sock);
+			hc_globals.sock = NULL;
+			return SWITCH_STATUS_FALSE;
+		}
+		ttl = hc_globals.config.ttl > 0 ? hc_globals.config.ttl : 1;
+		switch_mcast_hops(hc_globals.mcast_rx_sock, (uint8_t)ttl);
+	}
+#endif
 
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
 					  "HAC: heartbeat socket ready: iface=%s ip=%s mode=%s mcast=%s:%d ttl=%d\n",
@@ -1048,6 +1153,10 @@ void hc_transport_shutdown(void)
 	if (hc_globals.sock) {
 		switch_socket_close(hc_globals.sock);
 		hc_globals.sock = NULL;
+	}
+	if (hc_globals.mcast_rx_sock) {
+		switch_socket_close(hc_globals.mcast_rx_sock);
+		hc_globals.mcast_rx_sock = NULL;
 	}
 	if (hc_globals.proxy_sock) {
 		switch_socket_close(hc_globals.proxy_sock);

@@ -114,6 +114,9 @@ static void hc_config_defaults(hc_config_t *c)
 
 	/* spec 21.8: SESSIONS cadence is a group property; 5 = freshest allowed */
 	c->session_interval = 5;
+
+	/* spec 300: TopoID is not configured unless <topo> is present */
+	c->topo = DHAC_TOPO_INVALID;
 }
 
 static void hc_config_free(hc_config_t *c)
@@ -522,6 +525,52 @@ static void hc_config_cluster(switch_xml_t xml, hc_config_t *c)
 	c->min_slaves = hc_attr_int(xml, "min-slaves", HC_DEF_MIN_SLAVES);
 	c->redistribute_threshold = hc_attr_int(xml, "redistribute-threshold",
 											HC_DEF_REDISTRIBUTE_THRESHOLD);
+}
+
+/*
+	* spec 300: local TopoID FS<Region:0-F><AZ:0-F><Slot:00-3F>. Optional; when
+	* present it must carry valid ranges and is packed into dhac_topo_t. The value
+	* rides in every codec-0x30 pulse as the TOPO TLV (it is a per-node property,
+	* so it is NOT part of cfg_hash).
+	*/
+static void hc_config_topo(switch_xml_t xml, hc_config_t *c)
+{
+	static const char *const topo_attrs[] = { "region", "az", "slot", "type" };
+	const char *type;
+	int region, az, slot;
+
+	hc_config_warn_attrs(xml, "topo", topo_attrs,
+						 (int)(sizeof(topo_attrs) / sizeof(topo_attrs[0])));
+
+	/*
+	 * type= names the node kind (spec 300). This module is always a
+	 * FreeSWITCH slot node, so only "slot" is accepted here; the proxy kinds
+	 * (az-proxy/region-proxy) belong to the geo-DR daemons. An unknown value
+	 * is a configuration error and the whole <topo> is ignored.
+	 */
+	type = switch_xml_attr_soft(xml, "type");
+	if (!zstr(type) && strcasecmp(type, "slot") != 0) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+						  "HAC: <topo type=\"%s\"> is not supported by "
+						  "mod_handoff_cluster (only \"slot\"); ignoring <topo>\n",
+						  type);
+		return;
+	}
+
+	region = hc_attr_int(xml, "region", -1);
+	az = hc_attr_int(xml, "az", -1);
+	slot = hc_attr_int(xml, "slot", -1);
+	if (region < 0 || region > 15 || az < 0 || az > 15 ||
+		slot < 0 || slot > 63) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+						  "HAC: <topo> requires region 0..15, az 0..15, "
+						  "slot 0..63 (got region=%d az=%d slot=%d); ignoring\n",
+						  region, az, slot);
+		return;
+	}
+	c->topo = DHAC_TOPO_PACK((uint16_t)region, (uint16_t)az, (uint16_t)slot);
+	c->topo_type = DHAC_TOPO_TYPE_SLOT;
+	c->topo_set = 1;
 }
 
 static void hc_config_timers(switch_xml_t xml, hc_config_t *c)
@@ -1432,7 +1481,8 @@ switch_status_t hc_config_load(switch_bool_t reload)
 			if (!strcmp(x->name, "group") || !strcmp(x->name, "cluster") ||
 				!strcmp(x->name, "timers") || !strcmp(x->name, "probes") ||
 				!strcmp(x->name, "time") || !strcmp(x->name, "security") ||
-				!strcmp(x->name, "proxy") || !strcmp(x->name, "state-actions")) {
+				!strcmp(x->name, "topo") || !strcmp(x->name, "proxy") ||
+				!strcmp(x->name, "state-actions")) {
 				continue;
 			}
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
@@ -1455,6 +1505,12 @@ switch_status_t hc_config_load(switch_bool_t reload)
 		goto done;
 	}
 
+	{
+		switch_xml_t x = switch_xml_child(cfg, "topo");
+		if (x) {
+			hc_config_topo(x, &fresh);
+		}
+	}
 	{
 		switch_xml_t x = switch_xml_child(cfg, "cluster");
 		if (x) {

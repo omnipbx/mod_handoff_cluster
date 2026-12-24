@@ -136,7 +136,12 @@ stateDiagram-v2
 ### 2.4. Транспорт и `node-ip`
 
 - `mode="multicast"` (default) — пульс в multicast-группу + unicast-пробы;
-- `mode="unicast"` — только unicast-gossip по списку `member node-ip`
+- в `multicast` используются **два** сокета: `iface_ip:port` — отправка
+  (egress через `IP_MULTICAST_IF`) и приём unicast-проб/`STATE`; `0.0.0.0:port`
+  (`SO_REUSEADDR`, join группы через `iface_ip`) — приём multicast-пульсов.
+  Сокет, привязанный к `iface_ip`, группу **не** принимает, поэтому RX-группа
+  читается со второго сокета;
+- `mode="unicast"` — один сокет, только unicast-gossip по списку `member node-ip`
   (среды без multicast: VMware NAT, часть KVM-конфигураций, облако);
 - адрес пульса — `node-ip` **собственного** `<member>` (bind-адрес сокета),
   а не первичный адрес интерфейса; обязан принадлежать `interface`, иначе
@@ -258,7 +263,7 @@ me: switchs_uuid=01a06698-...-000106 node=freeswitch runtime_uuid=4f0d76cf-... t
 | Карантин | `quarantine:` (якорь, причина) |
 | Ворота возврата | `rejoin: state=... elapsed=...` |
 | Члены группы | строки `member <uuid> node_id <ip> <hostname> [never seen]` |
-| Транспорт | `transport: iface ip mode multicast started packets_sent packets_recv dup garbage hmac_fail` |
+| Транспорт | `transport: iface ip mode multicast mcast_rx started packets_sent packets_recv dup garbage hmac_fail` (`mcast_rx` = `up`/`off`) |
 | Отбраковка | `rejects: short magic ver group unknown_node stale_ts tlv critical_tlv legacy_v2 ip_mismatch` |
 | SESSIONS | `sessions: interval count limit age` |
 | Proxy | `proxy: enabled port setid started sent` |
@@ -295,6 +300,13 @@ me: switchs_uuid=01a06698-...-000106 node=freeswitch runtime_uuid=4f0d76cf-... t
     <member switchs-uuid="01a06698-...-000101" node-ip="192.168.92.101" hostname="node01"/>
     <!-- ... остальные члены -->
   </group>
+
+  <!-- spec 300: TopoID FS<Region:0-F><AZ:0-F><Slot:00-3F> + род узла (type);
+       присутствует в каждом пульсе кодека 0x30 (TLV TOPO 0x0D) — и member-,
+       и proxy-пульсе. region 0..15, az 0..15, slot 0..63. type="slot" —
+       этот модуль всегда слот; az-proxy / region-proxy зарезервированы под
+       geo-DR демоны и здесь отклоняются (ERROR + игнор <topo>). -->
+  <topo region="0" az="0" slot="62" type="slot"/>
 
   <cluster desired-masters="6" min-slaves="2" redistribute-threshold="50"/>
 

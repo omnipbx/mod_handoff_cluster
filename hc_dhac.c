@@ -553,6 +553,10 @@ int hc_dhac_config_build(dhac_config_t *out)
 	switch_copy_string(out->self_ip, hc_globals.iface_ip, sizeof(out->self_ip));
 	switch_copy_string(out->self_hostname, hc_globals.hostname, sizeof(out->self_hostname));
 
+	/* spec 300: TopoID + node kind, carried in every codec-0x30 pulse (TOPO TLV) */
+	out->topo = c->topo;
+	out->topo_type = c->topo_type;
+
 	/* transport */
 	switch_copy_string(out->group_name, c->group_name ? c->group_name : "",
 					   sizeof(out->group_name));
@@ -626,14 +630,23 @@ int hc_dhac_config_build(dhac_config_t *out)
 	}
 
 	/*
-	 * Boot identity: libdhac derives boot_id from boot_nonce so a reload (new
-	 * ctx) gets a fresh replay-guard namespace while a peer that merely restarts
-	 * its seq cannot be mistaken for a replay. Combine wall+mono clock with the
-	 * config address so consecutive builds (create/reload) differ even within
-	 * the same millisecond.
+	 * Boot identity / nonce epoch. libdhac uses boot_nonce both to derive
+	 * boot_id (replay-guard namespace) and as the boot epoch inside the
+	 * encrypted-v3 nonce. The envelope accepts a sender restart only when its
+	 * boot is STRICTLY GREATER than the last one seen, so boot_nonce must be
+	 * monotonic across restarts of the same node, not merely unique.
+	 *
+	 * Use the wall clock (ms since epoch, monotonic across process restarts
+	 * barring an NTP step backwards) shifted left, plus a per-process sequence
+	 * to disambiguate create/reload within the same millisecond. This keeps the
+	 * value strictly increasing across restarts without any on-disk state.
 	 */
-	out->boot_nonce = hc_wall_ms() ^ (hc_mono_ms() << 1) ^
-		(uint64_t)(uintptr_t)out;
+	{
+		static uint32_t hc_boot_seq;
+
+		out->boot_nonce = (hc_wall_ms() << 20) |
+			(uint64_t)(++hc_boot_seq & 0xFFFFFu);
+	}
 
 	/* members */
 	k = 0;

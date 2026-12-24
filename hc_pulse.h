@@ -43,6 +43,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#include <dhac.h>
 #include <dhac_wire.h>
 
 /* ---- envelope ---------------------------------------------------------- */
