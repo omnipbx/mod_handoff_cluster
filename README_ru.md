@@ -97,7 +97,7 @@ stateDiagram-v2
 | Этап | Что сделано |
 |---|---|
 | 5a | линковка `-ldhac`; shadow-контекст и сверка `CFG_HASH` |
-| 5b-1 | dual-run/observe: живой контекст, cross-decode wire-байтов |
+| 5b-1 | (исторический) dual-run/observe: живой контекст, cross-decode wire-байтов; заменён этапом 5b-2 |
 | 5b-2 | **libdhac авторитетен**: транспорт = recv + tick (50 мс); mirror состояния и peer-кэша |
 | 5c | `on_event` → асинхронная очередь (ESL/state-actions/takeover вне лока движка) |
 

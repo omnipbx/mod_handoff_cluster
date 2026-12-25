@@ -97,7 +97,7 @@ state-actions and takeover launch run outside the engine lock).
 | Stage | What was done |
 |---|---|
 | 5a | link `-ldhac`; shadow context and `CFG_HASH` cross-check |
-| 5b-1 | dual-run/observe: live context, cross-decode of wire bytes |
+| 5b-1 | (historical) dual-run/observe: live context, cross-decode of wire bytes; superseded by 5b-2 |
 | 5b-2 | **libdhac authoritative**: transport = recv + tick (50 ms); mirror of state and peer cache |
 | 5c | `on_event` → async queue (ESL/state-actions/takeover outside the engine lock) |
 

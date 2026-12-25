@@ -46,6 +46,7 @@
  */
 
 #include "mod_handoff_cluster.h"
+#include "hc_dhac.h"
 #include <dhac.h>
 
 #include <string.h>
@@ -144,6 +145,28 @@ void hc_dead_master_remove(const char *uuid)
 }
 
 /*
+ * Emit the completion side effects OUTSIDE dead_lock (an event handler may
+ * take it). `reason` is only for the log. A type 0x02 entry publishes a
+ * recovery_finish burst; a type 0x03 entry just withdraws.
+ */
+static void hc_dm_emit(const char *uuid, uint8_t type, int started,
+					   uint64_t created, const char *reason)
+{
+	uint64_t dur = created ? hc_mono_ms() - created : 0;
+
+	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
+					  "HAC: dead-master %s done (%s, type=0x%02x, started=%d, "
+					  "duration=%llums)\n", uuid, zstr(reason) ? "-" : reason,
+					  type, started, (unsigned long long)dur);
+	if (type == HC_TLV_RECOVERY_FROM) {
+		hc_event_recovery_from("finish", uuid, hc_globals.epoch, 0, NULL);
+		hc_event_recovery_finish(uuid, "single", dur);
+	} else {
+		hc_event_recoverys_from("withdraw", uuid, 1, hc_globals.epoch);
+	}
+}
+
+/*
  * Finish one recovery: remove the entry and emit the completion side effects
  * OUTSIDE dead_lock (an event handler may take it). A single (0x02) entry arms
  * the recovery_finish burst; a multi (0x03) entry just withdraws.
@@ -172,23 +195,78 @@ static void hc_dm_complete(const char *uuid, const char *reason)
 	}
 	switch_mutex_unlock(hc_globals.dead_lock);
 
-	if (!found) {
+	if (found) {
+		hc_dm_emit(uuid, type, started, created, reason);
+		/*
+		 * Tell the authoritative engine the recovery is done so it clears its
+		 * marker and arms RECOVERY_FINISH. This is the real completion signal
+		 * (the engine's takeover_ttl fuse no longer declares a finish).
+		 */
+		hc_dhac_recovery_done(uuid);
+	}
+}
+
+/*
+ * Safety fuse (spec 11, takeover-ttl): drop every tracked recovery whose
+ * lifetime reaches takeover-ttl. It covers BOTH "never started" (no
+ * takeover_start ever arrived) and "started but hung" (takeover_done /
+ * RECOVERY_FINISH never came). Without it a stuck entry would block a later
+ * death of the same node forever, because hc_dead_master_add() returns 0 for an
+ * already-tracked uuid.
+ *
+ * Runs from the 50 ms tick thread. pulse_count is advanced to the number of
+ * heartbeat intervals elapsed, matching the documented "pulse_count *
+ * heartbeat-interval" fuse semantics. Side effects are fired OUTSIDE dead_lock.
+ */
+void hc_dead_master_tick(void)
+{
+	struct { char uuid[64]; uint8_t type; int started; uint64_t created; }
+		expired[HC_MAX_DEAD_MASTERS];
+	uint64_t now = hc_mono_ms();
+	uint32_t ttl = hc_ttl_ms();
+	uint32_t hb = hc_hb_ms();
+	int i, j, n = 0;
+
+	if (ttl == 0) {
 		return;
 	}
 
-	{
-		uint64_t dur = created ? hc_mono_ms() - created : 0;
+	switch_mutex_lock(hc_globals.dead_lock);
+	for (i = 0; i < hc_globals.dead_master_count; ) {
+		hc_dead_master_t *dm = &hc_globals.dead_masters[i];
+		uint64_t age = now - dm->created_ms;
 
-		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
-						  "HAC: dead-master %s done (%s, type=0x%02x, started=%d, "
-						  "duration=%llums)\n", uuid, zstr(reason) ? "-" : reason,
-						  type, started, (unsigned long long)dur);
-		if (type == HC_TLV_RECOVERY_FROM) {
-			hc_event_recovery_from("finish", uuid, hc_globals.epoch, 0, NULL);
-			hc_event_recovery_finish(uuid, "single", dur);
-		} else {
-			hc_event_recoverys_from("withdraw", uuid, 1, hc_globals.epoch);
+		dm->pulse_count = hb ? (uint32_t)(age / hb) : dm->pulse_count;
+
+		if (age >= (uint64_t)ttl) {
+			switch_copy_string(expired[n].uuid, dm->uuid, sizeof(expired[n].uuid));
+			expired[n].type = dm->type;
+			expired[n].started = dm->started;
+			expired[n].created = dm->created_ms;
+			n++;
+			for (j = i; j < hc_globals.dead_master_count - 1; j++) {
+				hc_globals.dead_masters[j] = hc_globals.dead_masters[j + 1];
+			}
+			hc_globals.dead_master_count--;
+			continue;   /* re-check the element shifted into slot i */
 		}
+		i++;
+	}
+	/* a type 0x02 entry that timed out still arms the finish burst */
+	for (i = 0; i < n; i++) {
+		if (expired[i].type == HC_TLV_RECOVERY_FROM) {
+			hc_globals.mk.finish_left = HC_FINISH_PULSES;
+		}
+	}
+	switch_mutex_unlock(hc_globals.dead_lock);
+
+	for (i = 0; i < n; i++) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+						  "HAC: dead-master %s fuse expired (takeover-ttl=%ums, "
+						  "started=%d); dropping the recovery marker\n",
+						  expired[i].uuid, ttl, expired[i].started);
+		hc_dm_emit(expired[i].uuid, expired[i].type, expired[i].started,
+				   expired[i].created, "ttl-expired");
 	}
 }
 

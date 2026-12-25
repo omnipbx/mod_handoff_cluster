@@ -113,12 +113,14 @@
 /*
  * Recovery/takeover integration (spec 10/11).
  *
- * takeover-ttl is the SINGLE safety fuse for a published recovery marker,
- * measured in cluster PULSEs: when pulse_count * heartbeat-interval exceeds
- * it, the marker is dropped (recovery_from -> recovery_finish, recoverys_from
- * -> withdraw). It covers both "started but hung" and "never started" (a
- * manual `handoff_takeover takeover` publishes nothing). Clamped to
- * [HC_TAKEOVER_TTL_MIN_MS, HC_TAKEOVER_TTL_MAX_MS]; tune on the stand.
+ * takeover-ttl is the SAFETY FUSE for a published recovery marker, measured in
+ * cluster PULSEs: when pulse_count * heartbeat-interval exceeds it the marker
+ * is DROPPED (both recovery_from and recoverys_from). It only covers "started
+ * but hung" / "never started" (a manual `handoff_takeover takeover` publishes
+ * nothing) and MUST NOT declare a successful finish. A completed recovery is
+ * signalled by the takeover_done handler, which calls
+ * dhac_ctx_recovery_done() to clear the marker and arm RECOVERY_FINISH.
+ * Clamped to [HC_TAKEOVER_TTL_MIN_MS, HC_TAKEOVER_TTL_MAX_MS].
  */
 #define HC_DEF_TAKEOVER_TTL 1000
 #define HC_TAKEOVER_TTL_MIN_MS 100
@@ -929,6 +931,18 @@ void hc_takeover_unbind(void);
 int  hc_dead_master_add(const char *uuid, uint32_t node_id, uint8_t type, uint32_t quota);
 void hc_dead_master_remove(const char *uuid);
 void hc_dead_master_dump(switch_stream_handle_t *stream, int json);
+/*
+ * Safety fuse (takeover-ttl): drop tracked recoveries older than takeover-ttl.
+ * Called from the 50 ms tick thread; covers "never started" and "started but
+ * hung", so a stuck entry can never block a later death of the same node.
+ */
+void hc_dead_master_tick(void);
+/*
+ * Defer freeing a string dropped from the live configuration on reload: the
+ * transport threads read hc_globals.config without a lock and may still hold
+ * the pointer, so it is kept until unload (freed by hc_config_cleanup()).
+ */
+void hc_config_defer_free(char *p);
 void hc_event_redistribution(const char *target, const char *mode, uint32_t quota,
 							 uint32_t total, uint32_t unallocated, int candidates);
 

@@ -218,10 +218,53 @@ static void hc_config_free_retired(void)
 	}
 }
 
+/*
+ * Strings dropped from the LIVE configuration during a reload (hc_api_reload
+ * keeps the old transport tuple and replaces the freshly parsed strings). They
+ * cannot be freed at once: the transport threads read hc_globals.config without
+ * a lock and may still hold the pointer, so an immediate free is a
+ * use-after-free. Keep them until unload.
+ */
+typedef struct hc_deferred_free {
+	char *p;
+	struct hc_deferred_free *next;
+} hc_deferred_free_t;
+
+static hc_deferred_free_t *hc_deferred;
+
+void hc_config_defer_free(char *p)
+{
+	hc_deferred_free_t *d;
+
+	if (!p) {
+		return;
+	}
+	d = malloc(sizeof(*d));
+	if (!d) {
+		/* out of memory: leaking is still safer than freeing under a reader */
+		return;
+	}
+	d->p = p;
+	d->next = hc_deferred;
+	hc_deferred = d;
+}
+
+static void hc_config_free_deferred(void)
+{
+	while (hc_deferred) {
+		hc_deferred_free_t *next = hc_deferred->next;
+
+		switch_safe_free(hc_deferred->p);
+		free(hc_deferred);
+		hc_deferred = next;
+	}
+}
+
 void hc_config_cleanup(void)
 {
 	hc_config_free(&hc_globals.config);
 	hc_config_free_retired();
+	hc_config_free_deferred();
 }
 
 /*
@@ -306,6 +349,14 @@ static switch_status_t hc_config_group(switch_xml_t xml, hc_config_t *c)
 		"switchs-uuid", "node-ip", "hostname"
 	};
 	switch_xml_t m = NULL;
+	/*
+	 * Members are appended in XML order (NOT prepended). The wire slot id
+	 * (dhac sec_self_slot) is the member's index in this list, so keeping the
+	 * file order means a node added at the END of the XML gets a new trailing
+	 * index and never shifts the existing ones -- a rolling reload no longer
+	 * makes nodes reject each other's packets.
+	 */
+	hc_member_t **mlink = &c->members;
 
 	hc_config_warn_attrs(xml, "group", group_attrs,
 						 (int)(sizeof(group_attrs) / sizeof(group_attrs[0])));
@@ -483,8 +534,8 @@ static switch_status_t hc_config_group(switch_xml_t xml, hc_config_t *c)
 			return SWITCH_STATUS_FALSE;
 		}
 
-		member->next = c->members;
-		c->members = member;
+		*mlink = member;
+		mlink = &member->next;
 	}
 
 	/*

@@ -491,7 +491,7 @@ static int hc_api_streq(const char *a, const char *b)
 	return strcmp(a, b) == 0;
 }
 
-switch_status_t hc_api_reload(switch_stream_handle_t *stream)
+static switch_status_t hc_api_reload_locked(switch_stream_handle_t *stream)
 {
 	hc_config_t *c = &hc_globals.config;
 	hc_member_t *m = NULL;
@@ -511,6 +511,7 @@ switch_status_t hc_api_reload(switch_stream_handle_t *stream)
 	int members = 0, deferred = 0, pruned = 0, cluster_changed = 0;
 	int config_changed = 0, xml_reload_ok = 0, xml_reload_skipped = 0;
 	const char *xml_err = "Success";
+	char engine_err[256];
 	switch_status_t status;
 
 	/*
@@ -546,15 +547,15 @@ switch_status_t hc_api_reload(switch_stream_handle_t *stream)
 		c->unicast_only != old_unicast) {
 		deferred = 1;
 
-		switch_safe_free(c->interface);
+		hc_config_defer_free(c->interface);
 		c->interface = old_interface;
 		old_interface = NULL;
 
-		switch_safe_free(c->multicast_address);
+		hc_config_defer_free(c->multicast_address);
 		c->multicast_address = old_multicast;
 		old_multicast = NULL;
 
-		switch_safe_free(c->group_name);
+		hc_config_defer_free(c->group_name);
 		c->group_name = old_group;
 		old_group = NULL;
 
@@ -586,15 +587,15 @@ switch_status_t hc_api_reload(switch_stream_handle_t *stream)
 		(c->proxy.enabled && !old_proxy_enabled)) {
 		deferred = 1;
 
-		switch_safe_free(c->proxy.interface);
+		hc_config_defer_free(c->proxy.interface);
 		c->proxy.interface = old_proxy_interface;
 		old_proxy_interface = NULL;
 
-		switch_safe_free(c->proxy.multicast_address);
+		hc_config_defer_free(c->proxy.multicast_address);
 		c->proxy.multicast_address = old_proxy_multicast;
 		old_proxy_multicast = NULL;
 
-		switch_safe_free(c->proxy.key);
+		hc_config_defer_free(c->proxy.key);
 		c->proxy.key = old_proxy_key;
 		old_proxy_key = NULL;
 
@@ -660,11 +661,10 @@ switch_status_t hc_api_reload(switch_stream_handle_t *stream)
 	 * mode/group) cannot be applied live and comes back as deferred.
 	 */
 	{
-		char reload_err[256];
 		dhac_err_t rrc;
 
-		reload_err[0] = '\0';
-		rrc = hc_dhac_reload(reload_err, sizeof(reload_err));
+		engine_err[0] = '\0';
+		rrc = hc_dhac_reload(engine_err, sizeof(engine_err));
 		if (rrc == DHAC_ERR_RELOAD_DEFERRED) {
 			deferred = 1;
 			status = SWITCH_STATUS_SUCCESS;
@@ -674,7 +674,7 @@ switch_status_t hc_api_reload(switch_stream_handle_t *stream)
 			status = SWITCH_STATUS_FALSE;
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
 							  "HAC: engine reload failed: %s\n",
-							  reload_err[0] ? reload_err : "see the log");
+							  engine_err[0] ? engine_err : "see the log");
 		}
 	}
 	pruned = 0;
@@ -757,6 +757,19 @@ switch_status_t hc_api_reload(switch_stream_handle_t *stream)
 		}
 	}
 
+	/*
+	 * If the authoritative engine rejected the configuration, report it as an
+	 * error (the module config was parsed, but the engine keeps its previous
+	 * settings -- the two are inconsistent until the operator fixes the file).
+	 */
+	if (status != SWITCH_STATUS_SUCCESS) {
+		stream->write_function(stream,
+			"-ERR configuration reload failed: the engine rejected the "
+			"configuration (%s); it keeps its previous settings\n",
+			engine_err[0] ? engine_err : "see the log");
+		return SWITCH_STATUS_FALSE;
+	}
+
 	for (m = c->members; m; m = m->next) {
 		members++;
 	}
@@ -782,10 +795,6 @@ switch_status_t hc_api_reload(switch_stream_handle_t *stream)
 			"   transport tuple unchanged: reload the module to apply "
 			"interface/port/mode changes\n");
 	}
-	if (status != SWITCH_STATUS_SUCCESS) {
-		stream->write_function(stream,
-			"   warning: some member addresses could not be resolved, see the log\n");
-	}
 	if (xml_reload_ok) {
 		stream->write_function(stream, "   xml_reload: ok\n");
 	} else if (xml_reload_skipped) {
@@ -798,4 +807,25 @@ switch_status_t hc_api_reload(switch_stream_handle_t *stream)
 	}
 
 	return SWITCH_STATUS_SUCCESS;
+}
+
+/*
+	* Serialize reloads. Two concurrent `handoff_cluster reload` commands would
+	* otherwise race on hc_globals.config (published by a non-atomic struct copy in
+	* hc_config_load) and on the retired-config / deferred-free lists. The lock
+	* also covers the publish inside hc_config_load().
+	*/
+static switch_mutex_t *hc_reload_lock;
+
+switch_status_t hc_api_reload(switch_stream_handle_t *stream)
+{
+	switch_status_t rc;
+
+	if (!hc_reload_lock) {
+		switch_mutex_init(&hc_reload_lock, SWITCH_MUTEX_NESTED, hc_globals.pool);
+	}
+	switch_mutex_lock(hc_reload_lock);
+	rc = hc_api_reload_locked(stream);
+	switch_mutex_unlock(hc_reload_lock);
+	return rc;
 }

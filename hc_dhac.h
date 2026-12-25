@@ -31,12 +31,11 @@
  * handshake, markers, observer) now lives in libdhac (Deterministic High
  * Availability Cluster). This file maps the already-parsed hc_config_t onto a
  * dhac_config_t and drives a libdhac context from the module:
- *   - step 5a: create the context and cross-check CFG_HASH;
- *   - step 5b-1: live dual-run -- feed the same received datagrams to
- *     dhac_engine_on_packet(), tick dhac_engine_tick() every 50 ms and log a
- *     periodic divergence summary. The module's own engine stays authoritative
- *     and the library's send_udp is suppressed (observe only), so the wire is
- *     never duplicated.
+ *   - hc_dhac_shadow_start() creates the context and cross-checks CFG_HASH;
+ *   - the library IS the authoritative cluster engine: the module feeds every
+ *     received datagram to dhac_engine_on_packet(), ticks dhac_engine_tick()
+ *     every 50 ms and emits pulses through the real send_udp callback. The name
+ *     "shadow" is historical (the 5a cross-check step); the context is live.
  */
 
 #ifndef _HC_DHAC_H_
@@ -57,6 +56,21 @@ int hc_dhac_config_build(dhac_config_t *out);
 dhac_err_t hc_dhac_reload(char *err_buf, size_t err_len);
 
 /*
+ * Resolve every configured destination (members, observer/proxy recipients and
+ * multicast groups) once, so the hot send path never allocates from the pool.
+ * Called at engine start and after a successful reload.
+ */
+void hc_dhac_addrs_preseed(void);
+
+/*
+ * Signal the engine that a recovery it announced has actually COMPLETED (the
+ * host's takeover finished). Removes the engine's dead-master marker and, for a
+ * single recovery, arms the RECOVERY_FINISH burst. Serialized under the engine
+ * lock. Safe to call for an unknown uuid.
+ */
+void hc_dhac_recovery_done(const char *uuid);
+
+/*
  * Create the libdhac context from the current configuration and log the
  * CFG_HASH cross-check (module vs library). The context is created with the
  * real I/O callbacks but stays passive: it is not ticked and its send_udp is
@@ -66,23 +80,21 @@ switch_status_t hc_dhac_shadow_start(void);
 void hc_dhac_shadow_stop(void);
 
 /* ------------------------------------------------------------------------- */
-/* Migration step 5b-1: live dual-run (observe only)                         */
+/* Live engine lifecycle                                                     */
 /* ------------------------------------------------------------------------- */
 /*
- * The module's own engine stays authoritative. The libdhac context runs in
- * parallel: it consumes the same received datagrams, is ticked every 50 ms and
- * periodically logs a divergence summary (state/epoch/tenure/alive/quorum/
- * cfg_hash). Outgoing libdhac datagrams are captured and structurally
- * cross-decoded by the module codec, but not emitted (send_udp is gated).
+ * Bring the libdhac context online: it is ticked every 50 ms and its send_udp
+ * emits the real pulses. hc_dhac_live_stop() stops ticking; the context itself
+ * is destroyed by hc_dhac_shadow_stop() at unload.
  */
 void hc_dhac_live_start(void);
 void hc_dhac_live_stop(void);
 
-/* Feed one received datagram to the observe context (channel 0=cluster). */
+/* Feed one received datagram to the engine context (channel 0=cluster). */
 void hc_dhac_live_packet(int channel, const uint8_t *buf, size_t len,
 						 const char *src_ip, uint16_t src_port);
 
-/* Tick the observe context (called from the 50 ms tick thread). */
+/* Tick the engine context (called from the 50 ms tick thread). */
 void hc_dhac_live_tick(void);
 
 #endif /* _HC_DHAC_H_ */

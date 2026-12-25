@@ -192,7 +192,17 @@ static void hc_dhac_dump_pulse(const char *dir, const uint8_t *buf, size_t len)
 /* send_udp: real emit on the module sockets (channel 0=cluster, 1=observer) */
 /* ------------------------------------------------------------------------- */
 
-#define HC_DHAC_ADDR_CACHE 32
+/*
+ * Cache of resolved destination addresses. It must comfortably exceed the
+ * largest stable working set (cluster members + observer/proxy recipients +
+ * multicast groups): DHAC_MAX_NODES (64) slots plus proxy/observer peers. A
+ * miss allocates a switch_sockaddr_t from the module pool and the previous
+ * entry cannot be freed, so if the working set were larger than the cache every
+ * round-robin pass would leak (FIFO eviction => a miss on every access).
+ * hc_dhac_addrs_preseed() fills the cache once at engine start / reload so the
+ * runtime send path always hits.
+ */
+#define HC_DHAC_ADDR_CACHE (DHAC_MAX_NODES * 3 + 8)
 
 struct hc_dhac_addr {
 	char ip[64];
@@ -232,6 +242,38 @@ static switch_sockaddr_t *hc_dhac_resolve(const char *ip, uint16_t port, int cha
 		e->channel = channel;
 		hc_dhac_addr_n++;
 		return e->sa;
+	}
+}
+
+/*
+ * Resolve every configured destination once, at engine start / reload, so the
+ * hot send path (hc_dhac_resolve) only ever hits the cache and never allocates
+ * a new pool object per packet. Mirrors exactly the addresses the engine sends
+ * to: cluster members + cluster multicast (channel 0) and observer/proxy
+ * recipients + observer multicast (channel 1).
+ */
+void hc_dhac_addrs_preseed(void)
+{
+	hc_config_t *c = &hc_globals.config;
+	hc_member_t *m;
+	hc_proxy_member_t *pm;
+
+	for (m = c->members; m; m = m->next) {
+		if (!zstr(m->node_ip)) {
+			hc_dhac_resolve(m->node_ip, (uint16_t)c->port, 0);
+		}
+	}
+	for (pm = c->proxy.members; pm; pm = pm->next) {
+		if (!zstr(pm->node_ip)) {
+			hc_dhac_resolve(pm->node_ip, (uint16_t)c->proxy.port, 1);
+		}
+	}
+	if (!c->unicast_only && !zstr(c->multicast_address)) {
+		hc_dhac_resolve(c->multicast_address, (uint16_t)c->port, 0);
+	}
+	if (c->proxy.enabled && !c->proxy.unicast_only &&
+		!zstr(c->proxy.multicast_address)) {
+		hc_dhac_resolve(c->proxy.multicast_address, (uint16_t)c->proxy.port, 1);
 	}
 }
 
@@ -903,6 +945,9 @@ switch_status_t hc_dhac_shadow_start(void)
 					  mod_hash, dhac_hash,
 					  strcmp(mod_hash, dhac_hash) ? "MISMATCH" : "match");
 
+	/* pre-resolve every configured destination (no per-packet allocation) */
+	hc_dhac_addrs_preseed();
+
 	return SWITCH_STATUS_SUCCESS;
 }
 
@@ -952,7 +997,31 @@ dhac_err_t hc_dhac_reload(char *err_buf, size_t err_len)
 	 */
 	hc_dhac_maint_pushed = -1;
 	hc_dhac_quar_pushed = -1;
+	/* the member/observer set may have changed: pre-resolve the new addresses */
+	if (rc == DHAC_OK) {
+		hc_dhac_addrs_preseed();
+	}
 	return rc;
+}
+
+/*
+	* Host-driven recovery completion (see dhac_ctx_recovery_done): the module
+	* calls this from the takeover_done handler so the engine clears its marker and
+	* arms RECOVERY_FINISH. This is the ONLY completion signal -- the engine's
+	* takeover_ttl fuse is a safety net that never declares a successful finish.
+	*/
+void hc_dhac_recovery_done(const char *uuid)
+{
+	if (!hc_dhac_ctx || zstr(uuid)) {
+		return;
+	}
+	if (hc_dhac_lock) {
+		switch_mutex_lock(hc_dhac_lock);
+	}
+	dhac_ctx_recovery_done(hc_dhac_ctx, uuid);
+	if (hc_dhac_lock) {
+		switch_mutex_unlock(hc_dhac_lock);
+	}
 }
 
 void hc_dhac_live_start(void)
@@ -1047,18 +1116,37 @@ void hc_dhac_live_tick(void)
 
 int hc_membership_alive_count(void)
 {
+	int n;
+
 	if (!hc_dhac_ctx) {
 		return 1;
 	}
-	return dhac_ctx_get_alive_count(hc_dhac_ctx);
+	/* libdhac is not thread-safe: serialize with the engine tick */
+	if (hc_dhac_lock) {
+		switch_mutex_lock(hc_dhac_lock);
+	}
+	n = dhac_ctx_get_alive_count(hc_dhac_ctx);
+	if (hc_dhac_lock) {
+		switch_mutex_unlock(hc_dhac_lock);
+	}
+	return n;
 }
 
 int hc_membership_quorum_ok(void)
 {
+	int n;
+
 	if (!hc_dhac_ctx) {
 		return 0;
 	}
-	return dhac_ctx_is_quorum_ok(hc_dhac_ctx);
+	if (hc_dhac_lock) {
+		switch_mutex_lock(hc_dhac_lock);
+	}
+	n = dhac_ctx_is_quorum_ok(hc_dhac_ctx);
+	if (hc_dhac_lock) {
+		switch_mutex_unlock(hc_dhac_lock);
+	}
+	return n;
 }
 
 int hc_membership_dead_count(void)
@@ -1164,7 +1252,13 @@ void hc_handshake_dump(switch_stream_handle_t *stream, int json)
 	if (!hc_dhac_ctx) {
 		return;
 	}
+	if (hc_dhac_lock) {
+		switch_mutex_lock(hc_dhac_lock);
+	}
 	dhac_ctx_get_handshake(hc_dhac_ctx, &hs);
+	if (hc_dhac_lock) {
+		switch_mutex_unlock(hc_dhac_lock);
+	}
 	if (json) {
 		stream->write_function(stream,
 			"\"handshake\":{\"hs_state\":%u,\"view_count\":%u,\"acks\":%u,"
@@ -1226,7 +1320,13 @@ void hc_markers_dump(switch_stream_handle_t *stream)
 	dhac_rejoin_view_t rj;
 
 	if (hc_dhac_ctx) {
+		if (hc_dhac_lock) {
+			switch_mutex_lock(hc_dhac_lock);
+		}
 		dhac_ctx_get_rejoin(hc_dhac_ctx, &rj);
+		if (hc_dhac_lock) {
+			switch_mutex_unlock(hc_dhac_lock);
+		}
 		stream->write_function(stream, "rejoin: state=%s elapsed=%llums\n",
 							   hc_markers_state_str((int)rj.state),
 							   (unsigned long long)rj.state_age_ms);

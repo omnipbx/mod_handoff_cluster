@@ -120,6 +120,41 @@ static switch_status_t hc_identity_load(void)
 /* API                                                                       */
 /* ------------------------------------------------------------------------- */
 
+/*
+ * Extract the free-form reason that follows a two-token command
+ * ("maintenance on <reason>", "quarantine on <reason>"). switch_separate_string
+ * splits on single spaces and would truncate a multi-word reason at the second
+ * token, so take everything after the sub-command verbatim.
+ */
+static const char *hc_reason_from_cmd(const char *cmd)
+{
+	const char *p = cmd;
+	int tok = 0;
+
+	if (zstr(cmd)) {
+		return NULL;
+	}
+	while (*p) {
+		while (*p == ' ') {
+			p++;
+		}
+		if (!*p) {
+			break;
+		}
+		tok++;
+		while (*p && *p != ' ') {
+			p++;
+		}
+		if (tok == 2) {
+			while (*p == ' ') {
+				p++;
+			}
+			return *p ? p : NULL;
+		}
+	}
+	return NULL;
+}
+
 SWITCH_STANDARD_API(hc_api_function)
 {
 	char *mycmd = NULL;
@@ -149,10 +184,10 @@ SWITCH_STANDARD_API(hc_api_function)
 		hc_api_status(stream, argc > 1 && !strcasecmp(argv[1], "json"));
 	} else if (!strcasecmp(argv[0], "maintenance")) {
 		hc_api_maintenance(stream, argc > 1 ? argv[1] : NULL,
-						   argc > 2 ? argv[2] : NULL);
+						   hc_reason_from_cmd(cmd));
 	} else if (!strcasecmp(argv[0], "quarantine")) {
 		hc_api_quarantine(stream, argc > 1 ? argv[1] : NULL,
-						  argc > 2 ? argv[2] : NULL);
+						  hc_reason_from_cmd(cmd));
 	} else if (!strcasecmp(argv[0], "sync_clock")) {
 		hc_api_sync_clock(stream, SWITCH_FALSE);
 	} else if (!strcasecmp(argv[0], "sync_clock_when_idle")) {
@@ -208,9 +243,10 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_handoff_cluster_load)
 	}
 
 	/*
-	 * libdhac shadow (migration step 5a): build a dhac_config_t from the parsed
-	 * configuration and cross-check CFG_HASH against the standalone library.
-	 * No I/O is wired yet -- the context is never ticked, so it emits nothing.
+	 * Create the libdhac engine from the parsed configuration and cross-check
+	 * CFG_HASH (the historical "shadow" step 5a). The context is created here
+	 * but only brought online -- ticked and emitting pulses -- by
+	 * hc_transport_start() -> hc_dhac_live_start().
 	 */
 	hc_dhac_shadow_start();
 

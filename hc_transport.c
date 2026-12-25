@@ -724,6 +724,8 @@ static void *SWITCH_THREAD_FUNC hc_tick_thread(switch_thread_t *thread, void *ob
 		hc_load_refresh();
 		hc_sessions_tick();
 		hc_dhac_live_tick();
+		/* takeover-ttl safety fuse for stuck dead-master recoveries */
+		hc_dead_master_tick();
 		switch_sleep(50 * 1000);
 	}
 	return NULL;

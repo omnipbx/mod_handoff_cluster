@@ -285,6 +285,37 @@ static void hc_sa_ctx_free(hc_action_ctx_t *ctx)
 	free(ctx);
 }
 
+/*
+ * Apply the core-gate (`fsctl pause` / `fsctl resume`) ATOMICALLY with respect
+ * to a superseding transition: the "am I still current?" test and the API call
+ * run while holding sa_lock, so a newer transition cannot slip its own gate
+ * between our check and our call. Without this, an old MASTER worker could
+ * pass hc_sa_aborted(), a new SLAVE worker could run `fsctl pause`, and the old
+ * worker would then run `fsctl resume` -- leaving a SLAVE accepting calls.
+ *
+ * sa_lock is SWITCH_MUTEX_NESTED and `fsctl` is a fast, non-reentrant core
+ * command (it never fires sofia PUBLISH/UNPUBLISH/FAILURE), so holding the lock
+ * across the call cannot deadlock. The event is fired after the lock is
+ * released, as everywhere else in this file. Returns 1 if the gate was applied.
+ */
+static int hc_sa_gate(hc_action_ctx_t *ctx, const char *op)
+{
+	int applied = 0;
+	int ok = 0;
+
+	switch_mutex_lock(sa_lock);
+	if (!ctx->stop && ctx->gen == act_gen && !sa_shutting_down) {
+		ok = hc_sa_exec("fsctl", op, op);
+		applied = 1;
+	}
+	switch_mutex_unlock(sa_lock);
+
+	if (applied) {
+		hc_event_state_action(ctx->target_str, op, "-", ok ? "ok" : "error");
+	}
+	return applied;
+}
+
 static void *SWITCH_THREAD_FUNC hc_sa_worker(switch_thread_t *thread, void *obj)
 {
 	hc_action_ctx_t *ctx = obj;
@@ -299,11 +330,7 @@ static void *SWITCH_THREAD_FUNC hc_sa_worker(switch_thread_t *thread, void *obj)
 	 * before the profiles are reconfigured.
 	 */
 	if (!resume_gate) {
-		if (!hc_sa_aborted(ctx)) {
-			int ok = hc_sa_exec("fsctl", "pause", "pause");
-
-			hc_event_state_action(ctx->target_str, "pause", "-", ok ? "ok" : "error");
-		}
+		hc_sa_gate(ctx, "pause");
 	}
 
 	/*
@@ -352,11 +379,7 @@ static void *SWITCH_THREAD_FUNC hc_sa_worker(switch_thread_t *thread, void *obj)
 
 	/* MASTER last: re-open the core only after the profiles are up. */
 	if (resume_gate) {
-		if (!hc_sa_aborted(ctx)) {
-			int ok = hc_sa_exec("fsctl", "resume", "resume");
-
-			hc_event_state_action(ctx->target_str, "resume", "-", ok ? "ok" : "error");
-		}
+		hc_sa_gate(ctx, "resume");
 	}
 
 	hc_sa_ctx_free(ctx);
@@ -477,6 +500,16 @@ void hc_state_action_shutdown(void)
 
 	if (!sa_ready) {
 		return;
+	}
+
+	/*
+	 * The core-gate belongs to this module: a node we paused (any state but
+	 * MASTER -- the bootstrap and every non-MASTER transition run `fsctl
+	 * pause`) must not keep SCF_NO_NEW_SESSIONS after the module is gone.
+	 * Without this the node silently stops accepting calls post-unload.
+	 */
+	if (hc_globals.state != HC_STATE_MASTER) {
+		hc_sa_exec("fsctl", "resume", "resume");
 	}
 
 	sa_shutting_down = 1;
